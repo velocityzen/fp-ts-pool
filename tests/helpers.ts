@@ -7,9 +7,9 @@ import { test } from "vitest";
 const isEither = (a: unknown): a is E.Either<Error, unknown> =>
   Boolean(
     a &&
-      typeof a === "object" &&
-      "_tag" in a &&
-      (a._tag === "Left" || a._tag === "Right"),
+    typeof a === "object" &&
+    "_tag" in a &&
+    (a._tag === "Left" || a._tag === "Right"),
   );
 
 export function fromSeparated<E, A>(

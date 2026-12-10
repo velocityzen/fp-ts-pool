@@ -6,8 +6,10 @@ import { Pool } from "tarn";
 import { PoolOptions } from "tarn/dist/Pool";
 import { toPromise } from "./TaskEither";
 
-export interface WithPoolOptions<R>
-  extends Omit<PoolOptions<R>, "create" | "destroy" | "validate"> {
+export interface WithPoolOptions<R> extends Omit<
+  PoolOptions<R>,
+  "create" | "destroy" | "validate"
+> {
   create: () => TE.TaskEither<Error, R>;
   destroy: (client: R) => TE.TaskEither<Error, void>;
   validate?: (client: R) => TE.TaskEither<Error, boolean>;

@@ -171,13 +171,22 @@ testTaskEither("gracefully shutdown when client throws error", () => {
 testTaskEither("gracefully shutdown when client creation throws error", () => {
   let clients = 0;
 
+  // The third create fails at once, while the first two settle on a timer,
+  // so all three acquires are still waiting when the failure arrives and one
+  // of them gets it. Which one, and which client each of the others gets,
+  // depends on the order fp-ts and tarn queue them in.
   function create(): TE.TaskEither<Error, () => TE.TaskEither<Error, number>> {
     if (clients >= 2) {
       return TE.left(new Error("Failed to create more clients"));
     }
 
     clients++;
-    return TE.of(() => TE.of(clients));
+    const client = clients;
+    return pipe(
+      T.delay(1)(T.of(client)),
+      TE.fromTask,
+      TE.map((id) => () => TE.of(id)),
+    );
   }
 
   function destroy() {
@@ -212,7 +221,8 @@ testTaskEither("gracefully shutdown when client creation throws error", () => {
         ),
         T.tapIO((s) => () => {
           // we still have results from other clients because we use Task applicative
-          expect(s.right).toStrictEqual([22, 32]);
+          expect(s.left).toHaveLength(1);
+          expect(s.right).toHaveLength(2);
         }),
         T.map(fromSeparated),
         TE.mapLeft(flattenErrors),
