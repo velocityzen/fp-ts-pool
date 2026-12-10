@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { Bracket as B } from "fp-ts-bracket";
 import * as E from "fp-ts/lib/Either.js";
 import { pipe } from "fp-ts/lib/function.js";
@@ -7,6 +8,34 @@ import { Pool, TimeoutError } from "tarn";
 import { describe, expect, test, vi } from "vitest";
 import { withPool } from "../lib/index.js";
 import { createResources, sleep } from "./fixtures.js";
+
+// tarn clears its intervals with require("timers").clearInterval, which
+// Vitest doesn't fake; an ES namespace can't be reassigned, so take the module
+const timers = createRequire(import.meta.url)("timers") as {
+  clearInterval: typeof clearInterval;
+};
+
+/** Runs `f` on fake timers, intervals included, and back on real ones. */
+async function onFakeTimers(f: () => Promise<void>): Promise<void> {
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "Date",
+    ],
+  });
+  const realClearInterval = timers.clearInterval;
+  timers.clearInterval = globalThis.clearInterval;
+
+  try {
+    await f();
+  } finally {
+    timers.clearInterval = realClearInterval;
+    vi.useRealTimers();
+  }
+}
 
 const useResource = <R>(acquire: () => B.Bracket<Error, R>) =>
   pipe(
@@ -485,6 +514,70 @@ describe("validate", () => {
 });
 
 describe("the pool's lifetime", () => {
+  // MM-1295: tarn restarts reaping when a validation ends while it closes,
+  // and the interval destroys free resources a second time
+  test("closing while a validation runs destroys each resource once", () =>
+    onFakeTimers(async () => {
+      const destroyed: Array<number> = [];
+      const running = withPool({
+        create: () => TE.right(1),
+        // still running when the interval would tick
+        destroy: (resource) =>
+          TE.fromTask(
+            T.delay(2000)(T.fromIO(() => void destroyed.push(resource))),
+          ),
+        validate: () => TE.fromTask(T.delay(20)(T.of(true))),
+        min: 0,
+        max: 1,
+        idleTimeoutMillis: 1,
+        reapIntervalMillis: 10,
+      })((acquire) =>
+        pipe(
+          TE.fromIO(() => {
+            // a job the program doesn't wait for, which holds its resource
+            // until tarn's close has waited for the validation, then gives
+            // it back to be destroyed while the interval ticks
+            void pipe(
+              acquire(),
+              B.use(() => TE.fromTask(T.delay(130)(T.of(undefined)))),
+            )();
+          }),
+          // the pool closes while that job's validation runs
+          TE.tapTask(() => T.delay(5)(T.of(undefined))),
+        ),
+      )();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(await running).toStrictEqual(E.right(undefined));
+      expect(destroyed).toStrictEqual([1]);
+    }));
+
+  test("closing while a validation runs leaves no timer behind", () =>
+    onFakeTimers(async () => {
+      const running = withPool({
+        create: () => TE.right(1),
+        destroy: () => TE.right(undefined),
+        validate: () => TE.fromTask(T.delay(20)(T.of(true))),
+        min: 0,
+        max: 1,
+      })((acquire) =>
+        pipe(
+          TE.fromIO(() => {
+            // a job the program doesn't wait for
+            void useResource(acquire)();
+          }),
+          // the pool closes while that job's validation runs
+          TE.tapTask(() => T.delay(5)(T.of(undefined))),
+        ),
+      )();
+
+      await vi.advanceTimersByTimeAsync(200);
+
+      expect(await running).toStrictEqual(E.right(undefined));
+      expect(vi.getTimerCount()).toBe(0);
+    }));
+
   test("an acquire after the pool closed is a Left", async () => {
     let leaked: (() => B.Bracket<Error, number>) | undefined;
 

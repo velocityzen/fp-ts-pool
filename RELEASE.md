@@ -50,6 +50,9 @@ lists every change, how to spot affected code and what to write instead.
 - A `log` that throws, which tarn called inside a promise chain when a
   validation failed: the resource stayed in use and closing the pool waited
   forever. The pool now ignores what `log` throws.
+- Closing the pool while a validation ran, which restarted tarn's reaping
+  after it had stopped: free resources could be destroyed twice, and Node
+  stayed alive for up to `reapIntervalMillis` after the pool closed.
 
 ## Docs and tests
 

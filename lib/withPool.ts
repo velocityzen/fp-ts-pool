@@ -170,6 +170,17 @@ function createState<R, E>({
     validate: validate === undefined ? undefined : validator(validate),
   });
 
+  // tarn starts reaping when a validation succeeds, even while it closes,
+  // after it stopped reaping. The interval then destroys free resources a
+  // second time while tarn destroys them, and keeps Node alive until its
+  // next tick. Once the pool closes, nothing needs reaping
+  const startReaping = tarn._startReaping.bind(tarn);
+  tarn._startReaping = () => {
+    if (!state.closed) {
+      startReaping();
+    }
+  };
+
   // a destroy that outlives destroyTimeoutMillis is abandoned by tarn, which
   // reports it here and nowhere else
   tarn.on("destroyFail", (_, resource, error) => {
