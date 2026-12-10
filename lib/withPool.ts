@@ -105,6 +105,21 @@ interface State<R, E> {
   readonly recordDestroyFailure: (failure: Failure<E | Error>) => void;
 }
 
+/**
+ * The longest a timer can wait. Node, and browsers, run a longer one after
+ * 1 ms, so a timeout of `Infinity` would expire at once.
+ */
+const longestTimer = 2 ** 31 - 1;
+
+/** the options tarn sets timers with; idleTimeoutMillis it only compares */
+const timerOptions = [
+  "acquireTimeoutMillis",
+  "createTimeoutMillis",
+  "destroyTimeoutMillis",
+  "reapIntervalMillis",
+  "createRetryIntervalMillis",
+] as const;
+
 const open = <R, E>(
   options: WithPoolOptions<R, E>,
 ): TE.TaskEither<Error, State<R, E>> =>
@@ -118,6 +133,15 @@ function createState<R, E>({
   log,
   ...options
 }: WithPoolOptions<R, E>): State<R, E> {
+  for (const name of timerOptions) {
+    const ms = options[name];
+    if (ms !== undefined && ms > longestTimer) {
+      throw new Error(
+        `fp-ts-pool: ${name} can be at most ${String(longestTimer)} ms, the longest a timer can wait, not ${String(ms)}`,
+      );
+    }
+  }
+
   // A log that throws mustn't break the pool: tarn calls it inside its
   // promise chains, where a throw leaves a resource in use and the pool
   // unable to close

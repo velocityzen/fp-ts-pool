@@ -155,7 +155,9 @@ the pool was:</p>
 <p>An acquire made after the pool closed, or still waiting when it closes, is
 a Left too.</p></li>
 <li><p><strong>Invalid options</strong> (<code>min</code> greater than <code>max</code>, a <code>max</code> of 0, an unknown
-option) are a Left when the TaskEither runs, not a throw.</p></li>
+option) are a Left when the TaskEither runs, not a throw. So is a timeout
+longer than 2,147,483,647 ms (about 24.8 days), <code>Infinity</code> included:
+Node runs such a timer after 1 ms. <code>idleTimeoutMillis</code> may be anything.</p></li>
 <li><p><strong>Throws and rejections</strong> in <code>create</code>, <code>destroy</code> or a function given to
 <code>B.use</code> release every resource and destroy the pool, and then the
 TaskEither rejects with the original error, as in fp-ts-bracket.</p></li>

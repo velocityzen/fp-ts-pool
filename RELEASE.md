@@ -50,6 +50,9 @@ lists every change, how to spot affected code and what to write instead.
 - A `log` that throws, which tarn called inside a promise chain when a
   validation failed: the resource stayed in use and closing the pool waited
   forever. The pool now ignores what `log` throws.
+- A timeout longer than 2,147,483,647 ms, such as `Infinity`, which Node
+  runs after 1 ms: an acquire timed out at once. It is now a Left, as other
+  invalid options are.
 - Closing the pool while a validation ran, which restarted tarn's reaping
   after it had stopped: free resources could be destroyed twice, and Node
   stayed alive for up to `reapIntervalMillis` after the pool closed.

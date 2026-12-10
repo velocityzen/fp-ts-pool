@@ -163,7 +163,9 @@ const program = pipe(
   a Left too.
 
 - **Invalid options** (`min` greater than `max`, a `max` of 0, an unknown
-  option) are a Left when the TaskEither runs, not a throw.
+  option) are a Left when the TaskEither runs, not a throw. So is a timeout
+  longer than 2,147,483,647 ms (about 24.8 days), `Infinity` included:
+  Node runs such a timer after 1 ms. `idleTimeoutMillis` may be anything.
 - **Throws and rejections** in `create`, `destroy` or a function given to
   `B.use` release every resource and destroy the pool, and then the
   TaskEither rejects with the original error, as in fp-ts-bracket.

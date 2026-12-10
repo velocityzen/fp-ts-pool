@@ -664,6 +664,17 @@ describe("the pool's lifetime", () => {
       { min: 0, max: 1, unknown: true },
       /unsupported option opt\.unknown/,
     ],
+    // Node would run these timers after 1 ms
+    [
+      "an acquireTimeoutMillis of Infinity",
+      { min: 0, max: 1, acquireTimeoutMillis: Number.POSITIVE_INFINITY },
+      /^fp-ts-pool: acquireTimeoutMillis can be at most 2147483647 ms, the longest a timer can wait, not Infinity$/,
+    ],
+    [
+      "a reapIntervalMillis past the longest timer",
+      { min: 0, max: 1, reapIntervalMillis: 2 ** 31 },
+      /^fp-ts-pool: reapIntervalMillis can be at most 2147483647 ms/,
+    ],
   ])("%s is a Left when the TaskEither runs", async (_, options, message) => {
     const run = withPool({
       create: () => TE.right(1),

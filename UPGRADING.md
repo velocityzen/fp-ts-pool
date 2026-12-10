@@ -156,6 +156,15 @@ when it closes, is a Left at once rather than a wait for the timeout.
 `error instanceof TimeoutError` on the error itself rather than its
 `cause`.
 
+## Timeouts fit in a timer
+
+A timeout longer than 2,147,483,647 ms (about 24.8 days), `Infinity`
+included, is now a Left when the TaskEither runs, as other invalid options
+are. Node runs a timer that long after 1 ms, so in 0.1 such an acquire timed
+out at once. For a timeout that never comes, use 2,147,483,647.
+`idleTimeoutMillis` is never a timer, so it may be anything, `Infinity`
+included.
+
 ## Fixed
 
 These worked badly in 0.1 and need no change:
