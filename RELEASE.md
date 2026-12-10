@@ -47,6 +47,9 @@ lists every change, how to spot affected code and what to write instead.
   timed out.
 - `NaN` as a resource, which tarn never took back, so closing the pool
   waited forever.
+- A `log` that throws, which tarn called inside a promise chain when a
+  validation failed: the resource stayed in use and closing the pool waited
+  forever. The pool now ignores what `log` throws.
 
 ## Docs and tests
 

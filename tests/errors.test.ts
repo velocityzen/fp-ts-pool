@@ -453,6 +453,35 @@ describe("validate", () => {
       ]);
     },
   );
+
+  // MM-1286: tarn logs a failed validation inside a promise chain, where a
+  // throw left the resource in use and the pool unable to close
+  test("a log that throws on tarn's warning changes nothing", async () => {
+    const resources = createResources();
+    const log = vi.fn(() => {
+      throw new Error("log is broken");
+    });
+
+    const result = await withPool({
+      ...resources.factory,
+      validate: (resource) =>
+        resource === 1 ? TE.left(new Error("invalid")) : TE.right(true),
+      log,
+      min: 0,
+      max: 1,
+    })(useResource)();
+
+    expect(result).toStrictEqual(E.right(2));
+    expect(resources.log).toStrictEqual([
+      "create 1",
+      "destroy 1",
+      "create 2",
+      "destroy 2",
+    ]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("Tarn: resource validator threw an exception"),
+    );
+  });
 });
 
 describe("the pool's lifetime", () => {

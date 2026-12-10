@@ -146,7 +146,8 @@ const program = pipe(
   failure, whether it comes while the pool runs (an invalid or idle resource)
   or when it closes, and the first one fails the program once every resource
   is destroyed, even if the program succeeded. A destroy that outlives
-  `destroyTimeoutMillis` counts as a failure. `log` hears about each one.
+  `destroyTimeoutMillis` counts as a failure. `log` hears about each one,
+  and the pool ignores whatever `log` throws.
 - **Closing waits for destroys**, up to `destroyTimeoutMillis`, including
   those of resources whose create outlived `createTimeoutMillis`. A create
   still running when the pool closes has its resource destroyed when it

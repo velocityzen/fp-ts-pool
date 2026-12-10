@@ -118,19 +118,28 @@ function createState<R, E>({
   log,
   ...options
 }: WithPoolOptions<R, E>): State<R, E> {
+  // A log that throws mustn't break the pool: tarn calls it inside its
+  // promise chains, where a throw leaves a resource in use and the pool
+  // unable to close
+  const tell =
+    log === undefined
+      ? undefined
+      : (message: string) => {
+          try {
+            log(message);
+          } catch {
+            // nothing to tell it with
+          }
+        };
+
   const recordDestroyFailure = (failure: Failure<E | Error>) => {
     state.destroyFailure ??= failure;
-
-    try {
-      log?.(`fp-ts-pool: destroy failed: ${describe(reason(failure))}`);
-    } catch {
-      // a log that throws mustn't turn into a rejection tarn doesn't handle
-    }
+    tell?.(`fp-ts-pool: destroy failed: ${describe(reason(failure))}`);
   };
 
   const tarn = new Pool<Box<R>>({
     ...options,
-    log,
+    log: tell,
     propagateCreateError,
     create: () =>
       attempt(create).then((outcome) => {

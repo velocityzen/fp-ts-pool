@@ -143,7 +143,8 @@ timeout&#39;s <code>cause</code> is the last failure.</p></li>
 failure, whether it comes while the pool runs (an invalid or idle resource)
 or when it closes, and the first one fails the program once every resource
 is destroyed, even if the program succeeded. A destroy that outlives
-<code>destroyTimeoutMillis</code> counts as a failure. <code>log</code> hears about each one.</p></li>
+<code>destroyTimeoutMillis</code> counts as a failure. <code>log</code> hears about each one,
+and the pool ignores whatever <code>log</code> throws.</p></li>
 <li><p><strong>Closing waits for destroys</strong>, up to <code>destroyTimeoutMillis</code>, including
 those of resources whose create outlived <code>createTimeoutMillis</code>. A create
 still running when the pool closes has its resource destroyed when it
