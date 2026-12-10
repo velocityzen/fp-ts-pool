@@ -1,94 +1,72 @@
-fp-ts-pool 1.0.0 moves to fp-ts-bracket 1.0. It gives every resource back
-whatever happens, reports failed creates, destroys and timeouts instead of
-retrying, swallowing or hiding them, and makes the pool a Bracket you can
-combine with others.
+fp-ts-pool 2.0.0 drops tarn. The pool is built on fp-ts-bracket alone: you
+describe a resource as a `Bracket`, the one you'd write to use it without a
+pool, and the pool keeps up to `max` of them open and lends each to one task
+at a time. Acquiring, using and releasing a resource each have a timeout.
 
-**Upgrading from 0.1?** The
+**Upgrading from 1.0?** The
 [upgrade guide](https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md)
 lists every change, how to spot affected code and what to write instead.
 
 ## Breaking changes
 
-- **fp-ts-bracket 1.0 is a peer dependency**, rather than a 0.2 dependency
-  with its own copy, so install it yourself, as you do fp-ts. Node.js 22 or
-  later and fp-ts 2.16 or later are required.
-- **A failed create fails an acquire at once.** `propagateCreateError`
-  defaults to `true`, so a Left from `create` reaches the waiting acquire
-  instead of being retried until the acquire times out, 30 s by default.
-  `false` keeps the retries. A `create` that throws or rejects makes the
-  program reject.
-- **A failed destroy fails the program.** Every failure is recorded, while
-  the pool runs and when it closes, including a destroy that outlives
-  `destroyTimeoutMillis`. Once every resource is destroyed, the first one
-  fails the program. tarn used to pass them only to `log`. Closing waits,
-  up to `destroyTimeoutMillis`, for destroys still running, including those
-  of resources whose create timed out.
-- **Throws and rejections give the resource back** and destroy the pool, and
-  then the program rejects with the original error.
-- **Error types join.** `create`, `destroy`, `validate` and your function
-  may fail with any type, which reaches you unchanged. The pool's own
-  failures are `Error`s. With `Error` throughout, the types are those of 0.1.
-- **Timeouts say what happened**, as in "no resource after 52 ms, with 1 of
-  1 in use", with the last failed create as the cause, in place of
-  "operation timed out for an unknown reason". An acquire after the pool
-  closed, or still waiting when it closes, is a Left at once.
-- **Timeouts must fit in a timer.** A timeout longer than 2,147,483,647 ms
-  (about 24.8 days), `Infinity` included, is a Left, as other invalid options
-  are. Node runs such a timer after 1 ms, so in 0.1 the acquire timed out at
-  once. `idleTimeoutMillis` is never a timer, and may be anything.
-- **`fp-ts-pool/build/types` is gone.** The type declarations sit beside
-  each build now, so import types from the package root.
-
-## Improvements
-
-- **ESM imports work.** In 0.1 an `import` got the CommonJS build, and Node
-  couldn't load the ESM build at all. An `exports` map now gives `import` the
-  ESM build and `require` the CommonJS one. The package ships only its build,
-  and is marked free of side effects for bundlers.
+- **The resource is a `Bracket`.** `pool(resource, options)` and
+  `withPool(resource, options)(fn)` take it in place of `create` and
+  `destroy`. Any bracket works, one combined from others included.
+- **The options are `max` and `timeout`.** `timeout.acquire` (30 s by
+  default) covers both waiting for a resource and acquiring one, and
+  `timeout.release` (5 s) how long closing waits for a release. `min`, idle
+  reaping, `validate`, create retries, `propagateCreateError` and `log` are
+  gone: a resource stays open until the pool closes, and a failed acquire
+  of the resource fails the acquire that has waited longest, at once.
+- **The pool's failures are tagged values**, `AcquireTimeout`,
+  `UseTimeout`, `ReleaseTimeout`, `PoolClosed` and `InvalidPoolOptions`,
+  joined as `PoolError`, rather than `Error`s with a message.
+- **Type parameters are `<E, R>`**, as in `Bracket<E, R>`. `WithPoolOptions`
+  is `PoolOptions`.
+- **fp-ts-bracket 1.0.1** is the lowest version: it releases a resource
+  when the use fails with a value that throws as it's looked at.
+- **tarn is no longer a dependency.** The package has none.
 
 ## Added
 
-- `pool(options)`, the pool as a `Bracket` whose resource is the acquire
-  function, so pools combine with other brackets in `B.sequenceT` and the
-  rest: two pools, or a pool and a cache client, open together, and a pool
-  is destroyed when a sibling fails. `withPool(options)(fn)` is
-  `pipe(pool(options), B.use(fn))`.
-- `Acquire<E, R>`, the type of the acquire function.
+- **`timeout.use`.** A use that runs longer fails at once with
+  `UseTimeout`, the pool stops counting its resource, and releases it,
+  rather than lending it again, when the use ends.
+- **`isPoolError`**, which tells the pool's failures from your own.
+- **`timeout` values of `Infinity`**, for no timeout.
 
-## Fixed
+## Improvements
 
-- **Falsy resources** (`0`, `""`, `false`, `null`, `undefined`, `NaN` and
-  the rest), which tarn took to mean "wait for a callback", so every acquire
-  timed out.
-- **`NaN` as a resource**, which tarn never took back, so closing the pool
-  waited forever. Each resource is now tracked on its own, so equal and
-  identical values are fine.
-- **A `log` that throws**, which tarn called inside a promise chain when a
-  validation failed: the resource stayed in use and closing the pool waited
-  forever. The pool now ignores what `log` throws.
-- **Closing the pool while a validation ran**, which restarted tarn's reaping
-  after it had stopped: free resources could be destroyed twice, and Node
-  stayed alive for up to `reapIntervalMillis` after the pool closed.
+- **7 to 14 times as fast as 1.0.0**, allocating a fifth as much. An
+  acquire takes 0.16 µs one at a time and about 0.3 µs with 2,000 waiting,
+  where 1.0.0 took 2.3 µs; a pool per run, opened, used once and closed,
+  takes 2.9 µs rather than 10.6 µs.
+- **One timer per timeout.** Waiting acquires, resources being acquired,
+  uses and releases each share one timer per pool, set for whichever is due
+  first, rather than setting one each.
+- **No slowdown with many acquires waiting.** tarn took waiting acquires off
+  the front of an array, which costs more the longer the array, past about
+  16,000. The pool keeps them in a linked list.
 
 ## Docs and tests
 
-- A README that explains the pool's lifetime, errors, timeouts and options,
-  with worked examples, and what the pool costs: about 0.2 µs and 1 KB per
-  acquire over what tarn and fp-ts-bracket cost.
-- The [API reference](https://velocityzen.github.io/fp-ts-pool/) is
-  generated by [fp-ts-docs](https://github.com/velocityzen/fp-ts-docs), which
-  type-checks and runs every example.
-- Every line and branch of the library is tested, including throws,
-  rejections, timeouts, validation, contention and concurrent runs.
-- Property tests built with [Hegel](https://github.com/hegeldev/hegel) run
-  random workloads on a fake clock: options across their whole range,
-  invalid ones included, resources and failures of every kind, calls that
-  hang or never end, and jobs still running as the pool closes. They check
-  that at most `max` resources are in use, each handed to one job at a time
-  and destroyed exactly once, that every failure is reported, and that no
-  timer outlives the pool. A nightly job searches deeper.
+- The README, upgrade guide and API reference describe the new pool.
+- Every line and branch of the library is tested, with a fake clock for the
+  timeouts.
+- A [Hegel](https://github.com/hegeldev/hegel) state machine drives one run
+  of a pool, and several runs of one pool at once, through every order of
+  acquires, releases, uses, failures, timeouts and closing, on a fake clock.
+  After every step it checks the pool's rules: each resource lent to one
+  task of its own run at a time, a returning one to the acquire that has
+  waited longest and a free one last back first out, at most `max` counted,
+  every timeout exactly on time, no timer left once the pool closes, every
+  failure reaching the task it should, and every resource released exactly
+  once. The nightly job runs 2,000 cases of each, or `PROPERTY_TEST_CASES`.
+- Seeded bugs, from a lost resource to a timer left behind, check that the
+  tests catch what they should: each fails the unit tests, the state
+  machine or both.
 - Benchmarks, `npm run bench` and `npm run bench:scaling`, measure the pool
-  against tarn by hand.
+  against 1.0.0.
 
 **Full changelog:**
-https://github.com/velocityzen/fp-ts-pool/compare/0.1.2...1.0.0
+https://github.com/velocityzen/fp-ts-pool/compare/1.0.0...2.0.0

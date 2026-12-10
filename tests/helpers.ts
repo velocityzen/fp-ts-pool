@@ -13,8 +13,8 @@ const isEither = (a: unknown): a is E.Either<Error, unknown> =>
   );
 
 export function fromSeparated<E, A>(
-  separated: S.Separated<E[], A[]>,
-): E.Either<E[], A[]> {
+  separated: S.Separated<Array<E>, Array<A>>,
+): E.Either<Array<E>, Array<A>> {
   if (separated.left.length) {
     return E.left(separated.left);
   }
@@ -22,7 +22,7 @@ export function fromSeparated<E, A>(
   return E.right(separated.right);
 }
 
-export function flattenErrors(errors: Error[]): Error {
+export function flattenErrors(errors: Array<Error>): Error {
   const message = errors.map((error) => error.message).join("\n");
   return Error(message);
 }

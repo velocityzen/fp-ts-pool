@@ -5,15 +5,15 @@
 
 A pool of resources, such as database connections, for
 [fp-ts](https://gcanti.github.io/fp-ts), built on
-[tarn](https://github.com/vincit/tarn.js). You describe how to create and
-destroy a resource as TaskEithers. The pool hands each one out as a
-[Bracket](https://github.com/velocityzen/fp-ts-bracket), so it goes back to
-the pool however its use ends, and the pool is itself a Bracket, which
-destroys every resource when it closes.
+[fp-ts-bracket](https://github.com/velocityzen/fp-ts-bracket). You describe a
+resource as a `Bracket`, the one you'd write to use it without a pool. The
+pool keeps up to `max` of them open, lends each to one task at a time as a
+`Bracket` of its own, and releases them all when it closes. Acquiring, using
+and releasing a resource each have a timeout.
 
-**Upgrading from 0.1?** 1.0.0 makes fp-ts-bracket 1.0 a peer dependency,
-fails an acquire at once when `create` fails, reports failed destroys and
-joins error types. The
+**Upgrading from 1.0?** 2.0.0 drops tarn: the resource is a `Bracket`, the
+options are `max` and three timeouts, and the pool's failures are tagged
+values. The
 [upgrade guide](https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md)
 lists every change and what to do about it.
 
@@ -23,9 +23,9 @@ lists every change and what to do about it.
 npm install fp-ts fp-ts-bracket fp-ts-pool
 ```
 
-It needs Node.js 22 or later. `fp-ts` 2.16 or later and `fp-ts-bracket` 1.0
-or later are peer dependencies: the pool hands out brackets that you combine
-with your own. Make sure to always have a single version of `fp-ts` installed in your project. Multiple versions are known to cause `tsc` to hang during compilation. You can check the versions currently installed using `npm ls fp-ts` (make sure there's a single version and all the others are marked as `deduped`).
+It needs Node.js 22 or later. `fp-ts` 2.16 or later and `fp-ts-bracket`
+1.0.1 or later are peer dependencies: the pool takes and hands out brackets
+that you combine with your own. Make sure to always have a single version of `fp-ts` installed in your project. Multiple versions are known to cause `tsc` to hang during compilation. You can check the versions currently installed using `npm ls fp-ts` (make sure there's a single version and all the others are marked as `deduped`).
 
 Import from the package root, with ESM or CommonJS:
 
@@ -35,10 +35,10 @@ import { pool, withPool } from "fp-ts-pool";
 
 # Usage
 
-`pool(options)` is a `Bracket` whose resource is `acquire`, a function that
-takes a resource from the pool. `acquire()` is a `Bracket` too: hand it to
-`B.use` with what to do with the resource, and it goes back to the pool when
-that's done.
+`pool(resource, options)` is a `Bracket` whose resource is `acquire`, a
+function that takes a resource from the pool. `acquire()` is a `Bracket`
+too: hand it to `B.use` with what to do with the resource, and it goes back
+to the pool when that's done.
 
 ```ts
 import { pipe } from "fp-ts/function";
@@ -53,12 +53,12 @@ interface Connection {
 
 declare const connect: (url: string) => TE.TaskEither<Error, Connection>;
 
-const database = pool({
-  create: () => connect("postgres://localhost/shop"),
-  destroy: (connection) => connection.close(),
-  min: 0,
-  max: 10,
-});
+const connection = B.Bracket(
+  () => connect("postgres://localhost/shop"),
+  (connection) => connection.close(),
+);
+
+const database = pool(connection, { max: 10, timeout: { acquire: 5_000 } });
 
 // one pool for the whole program; each query borrows a connection
 const program = pipe(
@@ -79,20 +79,16 @@ const program = pipe(
   }),
 );
 
-const result = await program(); // Either<Error, { users; orders }>
+const result = await program(); // Either<Error | PoolError, { users; orders }>
 ```
 
-`withPool(options)(fn)` is the same as `pipe(pool(options), B.use(fn))`:
+`withPool(resource, options)(fn)` is the same as
+`pipe(pool(resource, options), B.use(fn))`:
 
 ```ts
 import { withPool } from "fp-ts-pool";
 
-const withDatabase = withPool({
-  create: () => connect("postgres://localhost/shop"),
-  destroy: (connection) => connection.close(),
-  min: 0,
-  max: 10,
-});
+const withDatabase = withPool(connection, { max: 10 });
 
 const program = withDatabase((acquire) =>
   pipe(
@@ -113,103 +109,112 @@ const program = pipe(
 );
 ```
 
+The resource can be any bracket: one made with `B.sequenceT` from two
+others is acquired, lent and released as one.
+
 # How the pool behaves
 
 - **One pool per run.** Nothing happens until the TaskEither runs. Each run
-  creates a pool and destroys it, with every resource in it, once the
+  opens a pool and closes it, releasing every resource in it, once the
   function given to `B.use` settles. Run it once around the program rather
   than once per request: a second run starts again with no resources.
-- **Resources are created on demand.** An acquire takes a free resource or,
-  when fewer than `max` exist, creates one; otherwise it waits for one to
-  come back. `min` doesn't create any up front: it only stops idle
-  resources from being destroyed.
+- **Resources are acquired on demand.** An acquire takes the free resource
+  used last or, when fewer than `max` count, acquires another; otherwise it
+  waits. Acquires that wait are served in the order they asked. A resource
+  stays open until the pool closes.
 - **Every resource goes back.** The resource returns to the pool when the
   function given to its `B.use` ends, whether it returns a Left or a Right,
   throws or rejects.
-- **Validation.** `validate` checks a free resource before it's handed out.
-  On `false`, a Left, a throw or a rejection, the pool destroys it and tries
-  another.
+- **At most `max` count at once:** those being acquired, free, lent and,
+  as the pool closes, being released.
 - **More than `max` at once can't be acquired.** A group that holds all its
   resources until it has every one, such as
   `B.sequenceT(acquire(), acquire(), acquire())` with `max: 2`, or an
   acquire inside the `use` of another with `max: 1`, waits until
-  `acquireTimeoutMillis` and fails. Acquire inside each task instead, as
+  `timeout.acquire` and fails. Acquire inside each task instead, as
   `query` does above: tasks then take turns with the resources.
-- **Errors join.** `create`, `destroy` and `validate` may fail with any type
-  `E`, and so may the function given to `B.use`. The pool's own failures are
-  `Error`s, so the program is a `TaskEither<E | Error | …, A>`.
-- **A failed create** fails the first acquire waiting for a resource with
-  the same Left, at once. With `propagateCreateError: false`, tarn's default, the pool retries
-  every `createRetryIntervalMillis` until the acquire times out, and the
-  timeout's `cause` is the last failure.
-- **A failed destroy** doesn't stop the others. The pool records every
-  failure, whether it comes while the pool runs (an invalid or idle resource)
-  or when it closes, and the first one fails the program once every resource
-  is destroyed, even if the program succeeded. A destroy that outlives
-  `destroyTimeoutMillis` counts as a failure. `log` hears about each one,
-  and the pool ignores whatever `log` throws.
-- **Closing waits for destroys**, up to `destroyTimeoutMillis`, including
-  those of resources whose create outlived `createTimeoutMillis`. A create
-  still running when the pool closes has its resource destroyed when it
-  arrives, after the program ends, and only `log` hears if that fails.
-- **Timeouts** are Lefts that say how long the acquire waited and how full
-  the pool was:
-
-  ```
-  fp-ts-pool: no resource after 30001 ms, with 10 of 10 in use
-  ```
-
-  An acquire made after the pool closed, or still waiting when it closes, is
-  a Left too.
-
-- **Invalid options** (`min` greater than `max`, a `max` of 0, an unknown
-  option) are a Left when the TaskEither runs, not a throw. So is a timeout
-  longer than 2,147,483,647 ms (about 24.8 days), `Infinity` included:
-  Node runs such a timer after 1 ms. `idleTimeoutMillis` may be anything.
-- **Throws and rejections** in `create`, `destroy` or a function given to
-  `B.use` release every resource and destroy the pool, and then the
-  TaskEither rejects with the original error, as in fp-ts-bracket.
+- **A failed acquire** of the resource fails the acquire that has waited
+  longest, at once, with the same Left, and the pool acquires another for
+  the others. A throw or a rejection reaches that acquire as a rejection.
+- **Timeouts.** An acquire that waits longer than `timeout.acquire` fails
+  with `AcquireTimeout`. A resource whose own acquire takes that long is
+  abandoned: it stops counting towards `max`, and is released as soon as it
+  arrives. A use that runs longer than `timeout.use` fails with
+  `UseTimeout` at once; the pool stops counting its resource, and releases
+  it, rather than lending it again, when the use ends. A release that takes
+  longer than `timeout.release` as the pool closes counts as a
+  `ReleaseTimeout` failure.
+- **Closing** fails the acquires still waiting, and any made later, with
+  `PoolClosed`, releases every free resource and each lent one as it comes
+  back, and waits for those releases. Then the program ends with the first
+  release that failed, even if the program succeeded. Releases of abandoned
+  resources aren't waited for, and their failures are ignored.
+- **Errors join.** The resource's bracket may fail with any type `E`, and so
+  may the function given to `B.use`. The pool's own failures are
+  `PoolError`s, tagged values that `isPoolError` recognises, so the program
+  is a `TaskEither<E | PoolError | …, A>`.
+- **Invalid options** (a `max` of 0, an unknown option, a negative timeout)
+  are an `InvalidPoolOptions` Left when the TaskEither runs, not a throw. So
+  is a timeout longer than 2,147,483,647 ms (about 24.8 days), other than
+  `Infinity`: Node runs such a timer after 1 ms.
+- **Throws and rejections** in the resource's bracket or a function given to
+  `B.use` give the resource back, and the TaskEither rejects with the
+  original error once the pool has closed, as in fp-ts-bracket.
 
 ## Options
 
-`create`, `destroy`, `min` and `max` are required.
+`max` is required.
 
-| Option                      | Default    |                                                                                 |
-| --------------------------- | ---------- | ------------------------------------------------------------------------------- |
-| `create`                    |            | `() => TaskEither<E, R>`                                                        |
-| `destroy`                   |            | `(resource: R) => TaskEither<E, void>`                                          |
-| `validate`                  |            | `(resource: R) => TaskEither<E, boolean>`, before each hand-out                 |
-| `min`                       |            | free resources to keep from being destroyed when idle                           |
-| `max`                       |            | resources that may exist at once                                                |
-| `acquireTimeoutMillis`      | `30000`    | how long an acquire waits                                                       |
-| `createTimeoutMillis`       | `30000`    | how long a create may take                                                      |
-| `destroyTimeoutMillis`      | `5000`     | how long a destroy may take                                                     |
-| `idleTimeoutMillis`         | `30000`    | how long a free resource above `min` lives                                      |
-| `reapIntervalMillis`        | `1000`     | how often idle resources are looked for                                         |
-| `createRetryIntervalMillis` | `200`      | how long to wait before retrying a failed create                                |
-| `propagateCreateError`      | **`true`** | fail the waiting acquire at once when `create` fails; tarn's default is `false` |
-| `log`                       |            | `(message: string) => void`, for tarn's warnings and failed destroys            |
+| Option            | Default    |                                                          |
+| ----------------- | ---------- | -------------------------------------------------------- |
+| `max`             |            | resources that may count at once                         |
+| `timeout.acquire` | `30000`    | how long an acquire waits, and a resource's acquire runs |
+| `timeout.use`     | `Infinity` | how long a use runs before it fails                      |
+| `timeout.release` | `5000`     | how long closing waits for a release                     |
+
+Every timeout is in milliseconds, from 0 to 2,147,483,647, or `Infinity`
+for none.
+
+## Errors
+
+| `_tag`               | Fields                    | When                                                |
+| -------------------- | ------------------------- | --------------------------------------------------- |
+| `AcquireTimeout`     | `timeout`, `inUse`, `max` | an acquire waited `timeout` ms                      |
+| `UseTimeout`         | `timeout`                 | a use ran `timeout` ms                              |
+| `ReleaseTimeout`     | `timeout`                 | a release took `timeout` ms as the pool closed      |
+| `PoolClosed`         |                           | an acquire waited as the pool closed, or came after |
+| `InvalidPoolOptions` | `message`                 | the options were invalid                            |
 
 # Performance
 
-The pool adds about 0.2 µs and 1 KB to each acquire, over the cost of
-fp-ts-bracket and of tarn itself, which is about 2 µs and 7 KB (Node 26,
-Apple M4 Max). In all, an acquire through the pool takes 10–20% longer than
-the same acquire made with tarn by hand.
+2.0 is 7 to 14 times as fast as 1.0.0, and allocates a fifth as much. Each
+row is per acquire, or per run for the last one (Node 26, Apple M4 Max):
+
+|                                          | 1.0.0          | 2.0                  |
+| ---------------------------------------- | -------------- | -------------------- |
+| one acquire at a time, `max: 1`          | 2.3 µs, 8.6 KB | 0.16 µs, 0.9 KB      |
+| the same, with `timeout.use`             |                | 0.22 µs, 1.4 KB      |
+| 2,000 acquires at once, `max` 1 to 100   | 2.3 µs, 8.2 KB | 0.27–0.32 µs, 1.7 KB |
+| a pool per run: open, one acquire, close | 10.6 µs, 31 KB | 2.9 µs, 9.3 KB       |
+
+An acquire from the pool costs less than acquiring and releasing a resource
+that's ready at once with a bare `B.Bracket`, 0.31 µs.
+
+The cost stays flat as the pool grows. Waiting acquires form a linked list
+and free resources a stack, so with 100,000 acquires waiting, or 10,000
+resources in use, each acquire costs about what it does with 1,000. In
+1.0.0, tarn's arrays made it 10 to 45 times slower.
+
+**Timeouts** set one timer per pool for each of `acquire`, `use` and
+`release`, for whichever is due first, rather than one for each acquire,
+use or release. The pool reads the time with `performance.now()`, so fake
+timers in tests must fake `performance` too, as Vitest's and Jest's do by
+default.
 
 ```sh
-npm run bench            # throughput against tarn by hand
+npm run bench            # throughput against 1.0.0
 npm run bench:scaling    # time per job as the pool grows
 ```
-
-Two limits are tarn's, and apply with or without the adapter:
-
-- **More than about 16,000 acquires waiting at once** make each one cost
-  tens of microseconds rather than one, because tarn takes waiting acquires
-  off the front of an array with `shift`, which V8 can't do in constant
-  time once an array is that long.
-- **A `max` in the thousands** makes each release and each create cost more,
-  because tarn finds a resource by scanning the list of those in use.
 
 # Documentation
 
@@ -219,11 +224,11 @@ Two limits are tarn's, and apply with or without the adapter:
   the source with `npm run docs` by
   [fp-ts-docs](https://github.com/velocityzen/fp-ts-docs), which also
   type-checks and runs every example.
-- [Upgrading from 0.1](https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md),
-  with every change in 1.0.0 and what to do about it.
+- [Upgrading](https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md)
+  from 1.0 to 2.0, and from 0.1 to 1.0, with every change and what to do
+  about it.
 - [fp-ts-bracket](https://github.com/velocityzen/fp-ts-bracket), for
   combining and using brackets.
-- [tarn](https://github.com/vincit/tarn.js), the pool underneath.
 - [fp-ts docs](https://gcanti.github.io/fp-ts)
 - [ecosystem](https://gcanti.github.io/fp-ts/ecosystem/)
 

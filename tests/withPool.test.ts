@@ -1,6 +1,6 @@
 import { Bracket as B } from "fp-ts-bracket";
 import * as A from "fp-ts/lib/Array.js";
-import { constVoid, pipe } from "fp-ts/lib/function.js";
+import { pipe } from "fp-ts/lib/function.js";
 import * as T from "fp-ts/lib/Task.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
 import {
@@ -11,224 +11,138 @@ import { expect } from "vitest";
 import { withPool } from "../lib/index.js";
 import { flattenErrors, fromSeparated, testTaskEither } from "./helpers.js";
 
-// eslint-disable-next-line @typescript-eslint/no-confusing-void-expression
-const TEVoid = TE.of(constVoid());
+type Client = () => TE.TaskEither<Error, number>;
 
-testTaskEither("acquire only one client when running in sequence", () => {
-  let clients = 0;
+/** clients numbered as they're asked for; `clients` counts those not released */
+function clientPool(create: (n: number) => TE.TaskEither<Error, Client>) {
+  const state = { asked: 0, clients: 0 };
+  const resource = B.Bracket<Error, Client>(
+    () => {
+      state.asked += 1;
+      return pipe(
+        create(state.asked),
+        TE.map((client) => {
+          state.clients += 1;
+          return client;
+        }),
+      )();
+    },
+    () =>
+      TE.fromIO(() => {
+        state.clients -= 1;
+      }),
+  );
+  return { state, withTestPool: withPool(resource, { max: 10 }) };
+}
 
-  function create() {
-    clients++;
-    return TE.of(() => TE.of<Error, number>(clients));
-  }
+const run = (
+  withTestPool: ReturnType<typeof clientPool>["withTestPool"],
+  parallel: boolean,
+  check?: (s: { left: Array<unknown>; right: Array<number> }) => void,
+) =>
+  withTestPool((acquire) => {
+    const wilt = parallel ? A.wilt(T.ApplicativePar) : A.wilt(T.ApplicativeSeq);
 
-  function destroy() {
-    clients--;
-    return TEVoid;
-  }
-
-  const withTestPool = withPool({
-    create,
-    destroy,
-    min: 1,
-    max: 10,
-  });
-
-  const traverseInParallel = A.wilt(T.ApplicativeSeq);
-
-  return pipe(
-    withTestPool((acquire) =>
-      pipe(
-        [10, 20, 30],
-        traverseInParallel((n) =>
-          pipe(
-            acquire(),
-            B.use((client) =>
-              pipe(
-                client(),
-                TE.map((i) => n + i),
-              ),
+    return pipe(
+      [10, 20, 30],
+      wilt((n) =>
+        pipe(
+          acquire(),
+          B.use((client) =>
+            pipe(
+              client(),
+              TE.map((i) => n + i),
             ),
           ),
         ),
-        T.map(fromSeparated),
-        TE.mapLeft(flattenErrors),
       ),
-    ),
+      T.tapIO((s) => () => {
+        check?.(s);
+      }),
+      T.map(fromSeparated),
+      TE.mapLeft((errors) =>
+        flattenErrors(
+          errors.map((e) =>
+            e instanceof Error ? e : new Error(JSON.stringify(e)),
+          ),
+        ),
+      ),
+    );
+  });
+
+testTaskEither("acquire only one client when running in sequence", () => {
+  const { state, withTestPool } = clientPool((n) =>
+    TE.right(() => TE.right(n)),
+  );
+
+  return pipe(
+    run(withTestPool, false),
     expectRightTaskEither((numbers) => {
       expect(numbers).toStrictEqual([11, 21, 31]);
-      expect(clients).toBe(0);
+      expect(state.clients).toBe(0);
     }),
   );
 });
 
+// T.ApplicativePar starts the last job first, so job 30 gets client 1
 testTaskEither("acquire three clients when running in parallel", () => {
-  let clients = 0;
-
-  function create() {
-    clients++;
-    return TE.of(() => TE.of<Error, number>(clients));
-  }
-
-  function destroy() {
-    clients--;
-    return TEVoid;
-  }
-
-  const withTestPool = withPool({
-    create,
-    destroy,
-    min: 1,
-    max: 10,
-  });
-
-  const traverseInParallel = A.wilt(T.ApplicativePar);
+  const { state, withTestPool } = clientPool((n) =>
+    TE.right(() => TE.right(n)),
+  );
 
   return pipe(
-    withTestPool((acquire) =>
-      pipe(
-        [10, 20, 30],
-        traverseInParallel((n) =>
-          pipe(
-            acquire(),
-            B.use((client) =>
-              pipe(
-                client(),
-                TE.map((i) => n + i),
-              ),
-            ),
-          ),
-        ),
-        T.map(fromSeparated),
-        TE.mapLeft(flattenErrors),
-      ),
-    ),
+    run(withTestPool, true),
     expectRightTaskEither((numbers) => {
-      expect(numbers).toStrictEqual([13, 23, 33]);
-      expect(clients).toBe(0);
+      expect(numbers).toStrictEqual([13, 22, 31]);
+      expect(state.clients).toBe(0);
     }),
   );
 });
 
 testTaskEither("shuts down gracefully when a client returns Left", () => {
-  let clients = 0;
-
-  function create(): TE.TaskEither<Error, () => TE.TaskEither<Error, number>> {
-    clients++;
-    const wantToFail = clients === 2;
-
-    return TE.of(() =>
-      wantToFail ? TE.left(new Error("Failed client #2")) : TE.of(clients),
-    );
-  }
-
-  function destroy() {
-    clients--;
-    return TEVoid;
-  }
-
-  const withTestPool = withPool({
-    create,
-    destroy,
-    min: 1,
-    max: 10,
-  });
-
-  const traverseInParallel = A.wilt(T.ApplicativePar);
+  const { state, withTestPool } = clientPool((n) =>
+    TE.right(() =>
+      n === 2 ? TE.left(new Error("Failed client #2")) : TE.right(n),
+    ),
+  );
 
   return pipe(
-    withTestPool((acquire) =>
-      pipe(
-        [10, 20, 30],
-        traverseInParallel((n) =>
-          pipe(
-            acquire(),
-            B.use((client) =>
-              pipe(
-                client(),
-                TE.map((i) => n + i),
-              ),
-            ),
-          ),
-        ),
-        T.tapIO((s) => () => {
-          // we still have results from other clients because we use Task applicative
-          expect(s.right).toStrictEqual([13, 33]);
-        }),
-        T.map(fromSeparated),
-        TE.mapLeft(flattenErrors),
-      ),
-    ),
+    run(withTestPool, true, (s) => {
+      // the other clients' results are there: the Task applicative runs all
+      expect(s.right).toStrictEqual([13, 31]);
+    }),
     expectLeftTaskEither((error) => {
-      expect(error.message).toBe("Failed client #2");
-      expect(clients).toBe(0);
+      expect(error).toStrictEqual(new Error("Failed client #2"));
+      expect(state.clients).toBe(0);
     }),
   );
 });
 
-testTaskEither("shuts down gracefully when create returns Left", () => {
-  let clients = 0;
+testTaskEither(
+  "shuts down gracefully when the resource's acquire returns Left",
+  () => {
+    // the third acquire fails at once, while the first two settle on a timer,
+    // so the oldest acquire waiting, job 30's, gets the failure. Job 20 gets
+    // client 1, and job 10 gets it next, before client 2 arrives
+    const { state, withTestPool } = clientPool((n) =>
+      n > 2
+        ? TE.left(new Error("Failed to create more clients"))
+        : pipe(
+            T.delay(1)(T.of(n)),
+            TE.fromTask,
+            TE.map((id) => () => TE.right(id)),
+          ),
+    );
 
-  // The third create fails at once, while the first two settle on a timer,
-  // so all three acquires are still waiting when the failure arrives and one
-  // of them gets it. Which one, and which client each of the others gets,
-  // depends on the order fp-ts and tarn queue them in.
-  function create(): TE.TaskEither<Error, () => TE.TaskEither<Error, number>> {
-    if (clients >= 2) {
-      return TE.left(new Error("Failed to create more clients"));
-    }
-
-    clients++;
-    const client = clients;
     return pipe(
-      T.delay(1)(T.of(client)),
-      TE.fromTask,
-      TE.map((id) => () => TE.of(id)),
+      run(withTestPool, true, (s) => {
+        expect(s.left).toHaveLength(1);
+        expect(s.right).toStrictEqual([11, 21]);
+      }),
+      expectLeftTaskEither((error) => {
+        expect(error).toStrictEqual(new Error("Failed to create more clients"));
+        expect(state.clients).toBe(0);
+      }),
     );
-  }
-
-  function destroy() {
-    clients--;
-    return TEVoid;
-  }
-
-  const withTestPool = withPool({
-    create,
-    destroy,
-    min: 1,
-    max: 10,
-    propagateCreateError: true,
-  });
-
-  const traverseInParallel = A.wilt(T.ApplicativePar);
-
-  return pipe(
-    withTestPool((acquire) =>
-      pipe(
-        [10, 20, 30],
-        traverseInParallel((n) =>
-          pipe(
-            acquire(),
-            B.use((client) =>
-              pipe(
-                client(),
-                TE.map((i) => n + i),
-              ),
-            ),
-          ),
-        ),
-        T.tapIO((s) => () => {
-          // we still have results from other clients because we use Task applicative
-          expect(s.left).toHaveLength(1);
-          expect(s.right).toHaveLength(2);
-        }),
-        T.map(fromSeparated),
-        TE.mapLeft(flattenErrors),
-      ),
-    ),
-    expectLeftTaskEither((error) => {
-      expect(error.message).toBe("Failed to create more clients");
-      expect(clients).toBe(0);
-    }),
-  );
-});
+  },
+);

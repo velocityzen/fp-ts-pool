@@ -1,52 +1,48 @@
 // How the pool scales, against the built package: `npm run bench:scaling`
-// builds it first. Each table runs a pool, with the adapter and with tarn by
-// hand, at sizes 10 times apart, and shows the time per job: flat for an
-// operation that scales linearly, growing for one that doesn't.
+// builds it first. Each table runs fp-ts-pool 1.0.0, built on tarn and
+// installed as fp-ts-pool-v1, and this build at sizes 10 times apart, and
+// shows the time per job: flat for an operation that scales linearly,
+// growing for one that doesn't.
 import * as E from "fp-ts/lib/Either.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
 import { pipe } from "fp-ts/lib/function.js";
 import { Bracket as B } from "fp-ts-bracket";
-import { Pool } from "tarn";
 import { withPool } from "fp-ts-pool";
+import * as v1 from "fp-ts-pool-v1";
 
 const create = () => TE.right({});
 const destroy = () => TE.right(undefined);
 
-/** jobs acquires at once from a pool of max, each used for one tick */
-const adapter = (jobs, max) =>
-  withPool({ create, destroy, min: 0, max, acquireTimeoutMillis: 600_000 })(
-    (acquire) => async () => {
-      const results = await Promise.all(
-        Array.from({ length: jobs }, () =>
-          pipe(
-            acquire(),
-            B.use(() => TE.right(undefined)),
-          )(),
-        ),
-      );
-      return results.find(E.isLeft) ?? E.right(undefined);
-    },
+/** jobs acquires at once from a pool, each used for one tick */
+const jobsAtOnce = (jobs) => (acquire) => async () => {
+  const results = await Promise.all(
+    Array.from({ length: jobs }, () =>
+      pipe(
+        acquire(),
+        B.use(() => TE.right(undefined)),
+      )(),
+    ),
   );
+  return results.find(E.isLeft) ?? E.right(undefined);
+};
 
-const byHand = (jobs, max) => async () => {
-  const tarn = new Pool({
-    create: () => Promise.resolve({}),
-    destroy: () => Promise.resolve(),
-    min: 0,
-    max,
-    acquireTimeoutMillis: 600_000,
-  });
-  try {
-    await Promise.all(
-      Array.from({ length: jobs }, async () => {
-        const r = await tarn.acquire().promise;
-        tarn.release(r);
-      }),
-    );
-    return E.right(undefined);
-  } finally {
-    await tarn.destroy();
-  }
+const builds = {
+  "1.0.0": (jobs, max) =>
+    v1.withPool({
+      create,
+      destroy,
+      min: 0,
+      max,
+      acquireTimeoutMillis: 600_000,
+    })(jobsAtOnce(jobs)),
+  "2.0": (jobs, max) =>
+    withPool(
+      B.Bracket(() => create()(), destroy),
+      {
+        max,
+        timeout: { acquire: 600_000 },
+      },
+    )(jobsAtOnce(jobs)),
 };
 
 async function median(run, times = 5) {
@@ -66,11 +62,13 @@ async function median(run, times = 5) {
 async function table(title, sizes) {
   console.log(`\n${title}`);
   console.log(
-    `  ${"".padEnd(24)} ${"withPool".padStart(14)} ${"tarn".padStart(14)}`,
+    `  ${"".padEnd(24)} ${Object.keys(builds)
+      .map((name) => name.padStart(14))
+      .join(" ")}`,
   );
   for (const [label, jobs, max] of sizes) {
     const cells = [];
-    for (const build of [adapter, byHand]) {
+    for (const build of Object.values(builds)) {
       try {
         const ms = await median(build(jobs, max));
         cells.push(`${((ms * 1e6) / jobs).toFixed(0).padStart(8)} ns/job`);

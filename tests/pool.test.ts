@@ -5,7 +5,7 @@ import { pipe } from "fp-ts/lib/function.js";
 import * as T from "fp-ts/lib/Task.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
 import { describe, expect, test } from "vitest";
-import { type Acquire, pool, withPool } from "../lib/index.js";
+import { type Acquire, pool, type PoolError, withPool } from "../lib/index.js";
 import { createResources } from "./fixtures.js";
 
 const useResource = <E, R>(acquire: Acquire<E, R>) =>
@@ -21,12 +21,53 @@ describe("pool", () => {
     const resources = createResources();
 
     const result = await pipe(
-      pool({ ...resources.factory, min: 0, max: 1 }),
+      pool(resources.resource, { max: 1 }),
       B.use(useResource),
     )();
 
     expect(result).toStrictEqual(E.right(1));
-    expect(resources.log).toStrictEqual(["create 1", "destroy 1"]);
+    expect(resources.log).toStrictEqual(["acquire 1", "release 1"]);
+  });
+
+  test("lends a free resource again rather than acquiring another", async () => {
+    const resources = createResources();
+
+    const result = await pipe(
+      pool(resources.resource, { max: 3 }),
+      B.use((acquire) =>
+        pipe(
+          useResource(acquire),
+          TE.flatMap(() => useResource(acquire)),
+          TE.flatMap(() => useResource(acquire)),
+        ),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.right(1));
+    expect(resources.log).toStrictEqual(["acquire 1", "release 1"]);
+  });
+
+  test("lends the resource that came back last first", async () => {
+    const resources = createResources();
+
+    const result = await pipe(
+      pool(resources.resource, { max: 2 }),
+      B.use((acquire) =>
+        pipe(
+          acquire(),
+          B.use((first) =>
+            pipe(
+              acquire(),
+              B.use((second) => TE.right([first, second])),
+            ),
+          ),
+          TE.flatMap(() => useResource(acquire)),
+        ),
+      ),
+    )();
+
+    // 1 came back after 2
+    expect(result).toStrictEqual(E.right(1));
   });
 
   test("combines with other brackets: two pools in one sequenceT", async () => {
@@ -35,17 +76,14 @@ describe("pool", () => {
 
     const result = await pipe(
       B.sequenceT(
-        pool({ ...numbers.factory, min: 0, max: 1 }),
-        pool({
-          create: () =>
-            pipe(
-              letters.factory.create(),
-              TE.map((n) => "abc"[n - 1]),
-            ),
-          destroy: () => letters.factory.destroy(0),
-          min: 0,
-          max: 1,
-        }),
+        pool(numbers.resource, { max: 1 }),
+        pool(
+          pipe(
+            letters.resource,
+            B.map((n) => "abc"[n - 1]),
+          ),
+          { max: 1 },
+        ),
       ),
       B.use(([acquireNumber, acquireLetter]) =>
         pipe(
@@ -60,18 +98,32 @@ describe("pool", () => {
     expect(letters.live).toBe(0);
   });
 
-  test("is destroyed when a sibling bracket fails to acquire", async () => {
-    const leaked: { acquire?: Acquire<Error, number> } = {};
+  test("takes a resource made of other brackets, and releases them all", async () => {
+    const connections = createResources();
+    const sessions = createResources();
+
+    const result = await withPool(
+      B.sequenceTSeq(connections.resource, sessions.resource),
+      { max: 1 },
+    )((acquire) =>
+      pipe(
+        acquire(),
+        B.use(([c, s]) => TE.right(c + s)),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.right(2));
+    expect(connections.log).toStrictEqual(["acquire 1", "release 1"]);
+    expect(sessions.log).toStrictEqual(["acquire 1", "release 1"]);
+  });
+
+  test("is closed when a sibling bracket fails to acquire", async () => {
+    const leaked: { acquire?: Acquire<PoolError, number> } = {};
 
     const result = await pipe(
       B.sequenceTSeq(
         pipe(
-          pool({
-            create: () => TE.right(1),
-            destroy: () => TE.right(undefined),
-            min: 0,
-            max: 1,
-          }),
+          pool(B.of(1), { max: 1 }),
           B.map((acquire) => {
             leaked.acquire = acquire;
             return acquire;
@@ -87,29 +139,27 @@ describe("pool", () => {
       throw new Error("the pool never ran");
     }
     const after = await useResource(leaked.acquire)();
-    expect(after).toStrictEqual(
-      E.left(new Error("fp-ts-pool: acquire after the pool closed")),
-    );
+    expect(after).toStrictEqual(E.left({ _tag: "PoolClosed" }));
   });
 
   test("each run is a new pool", async () => {
     const resources = createResources();
-    const database = pool({ ...resources.factory, min: 0, max: 1 });
+    const database = pool(resources.resource, { max: 1 });
     const run = pipe(database, B.use(useResource));
 
     expect(await run()).toStrictEqual(E.right(1));
     expect(await run()).toStrictEqual(E.right(2));
     expect(resources.log).toStrictEqual([
-      "create 1",
-      "destroy 1",
-      "create 2",
-      "destroy 2",
+      "acquire 1",
+      "release 1",
+      "acquire 2",
+      "release 2",
     ]);
   });
 
   test("concurrent runs are separate pools, each with its own max", async () => {
     const resources = createResources();
-    const database = pool({ ...resources.factory, min: 0, max: 1 });
+    const database = pool(resources.resource, { max: 1 });
     // each run holds its one resource until both runs have one
     const held = Promise.withResolvers<undefined>();
     let holding = 0;
@@ -140,37 +190,36 @@ describe("pool", () => {
 
 describe("contention", () => {
   test.each([1, 3, 8])(
-    "with max %i, never more than max resources are created or in use",
+    "with max %i, never more than max resources are acquired or in use",
     async (max) => {
       const resources = createResources();
       let inUse = 0;
       let peak = 0;
 
-      const result = await withPool({ ...resources.factory, min: 0, max })(
-        (acquire) =>
-          pipe(
-            Array.from({ length: 40 }, (_, job) => job),
-            A.traverse(TE.ApplicativePar)((job) =>
-              pipe(
-                acquire(),
-                B.use(() =>
-                  pipe(
-                    TE.fromIO(() => {
-                      inUse += 1;
-                      peak = Math.max(peak, inUse);
-                    }),
-                    TE.chainFirst(() =>
-                      TE.fromTask(T.delay(job % 3)(T.of(undefined))),
-                    ),
-                    TE.map(() => {
-                      inUse -= 1;
-                      return job;
-                    }),
+      const result = await withPool(resources.resource, { max })((acquire) =>
+        pipe(
+          Array.from({ length: 40 }, (_, job) => job),
+          A.traverse(TE.ApplicativePar)((job) =>
+            pipe(
+              acquire(),
+              B.use(() =>
+                pipe(
+                  TE.fromIO(() => {
+                    inUse += 1;
+                    peak = Math.max(peak, inUse);
+                  }),
+                  TE.chainFirst(() =>
+                    TE.fromTask(T.delay(job % 3)(T.of(undefined))),
                   ),
+                  TE.map(() => {
+                    inUse -= 1;
+                    return job;
+                  }),
                 ),
               ),
             ),
           ),
+        ),
       )();
 
       expect(result).toStrictEqual(
@@ -181,10 +230,56 @@ describe("contention", () => {
       expect(resources.live).toBe(0);
     },
   );
+
+  test("waiting acquires get resources in the order they asked", async () => {
+    const order: Array<number> = [];
+
+    // traverseArray starts the jobs in order; A.traverse with
+    // ApplicativePar starts the last one first
+    const result = await withPool(B.of("r"), { max: 1 })((acquire) =>
+      pipe(
+        [1, 2, 3, 4, 5],
+        TE.traverseArray((job) =>
+          pipe(
+            acquire(),
+            B.use(() =>
+              TE.fromIO(() => {
+                order.push(job);
+              }),
+            ),
+          ),
+        ),
+      ),
+    )();
+
+    expect(E.isRight(result)).toBe(true);
+    expect(order).toStrictEqual([1, 2, 3, 4, 5]);
+  });
+
+  test("50,000 waiting acquires don't slow each other down", async () => {
+    // tarn took them off an array with shift, which slows down past about
+    // 16,000 (MM-1277)
+    const jobs = 50_000;
+
+    const result = await withPool(B.of(0), { max: 1 })((acquire) =>
+      pipe(
+        Array.from({ length: jobs }, (_, job) => job),
+        TE.traverseArray((job) =>
+          pipe(
+            acquire(),
+            B.use((n) => TE.right(n + job)),
+          ),
+        ),
+        TE.map((all) => all.length),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.right(jobs));
+  });
 });
 
 describe("error types", () => {
-  test("a create Left of any type is the acquire's Left, unchanged", async () => {
+  test("a Left of any type from the resource's acquire is the acquire's Left, unchanged", async () => {
     const values: Array<unknown> = [
       "down",
       undefined,
@@ -195,37 +290,28 @@ describe("error types", () => {
     ];
 
     for (const value of values) {
-      const result = await withPool({
-        create: () => TE.left(value),
-        destroy: () => TE.right(undefined),
-        min: 0,
-        max: 1,
-      })(useResource)();
+      const result = await withPool(
+        B.Bracket(TE.left(value), () => TE.right(undefined)),
+        { max: 1 },
+      )(useResource)();
 
       expect(result).toStrictEqual(E.left(value));
     }
   });
 
-  test("a destroy Left of any type fails the pool's release, unchanged", async () => {
+  test("a Left of any type from the resource's release fails the pool's release, unchanged", async () => {
     for (const value of ["cannot close", undefined, Object.create(null)]) {
-      const result = await withPool({
-        create: () => TE.right(1),
-        destroy: () => TE.left(value),
-        min: 0,
-        max: 1,
-      })(useResource)();
+      const result = await withPool(
+        B.Bracket(TE.right(1), () => TE.left(value)),
+        { max: 1 },
+      )(useResource)();
 
       expect(result).toStrictEqual(E.left(value));
     }
   });
 
   test("fn may fail with its own error type", async () => {
-    const result = await withPool({
-      create: () => TE.right(1),
-      destroy: () => TE.right(undefined),
-      min: 0,
-      max: 1,
-    })((acquire) =>
+    const result = await withPool(B.of(1), { max: 1 })((acquire) =>
       pipe(
         acquire(),
         B.use(() => TE.left({ _tag: "NotFound" as const })),

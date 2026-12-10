@@ -1,8 +1,8 @@
 // Throughput benchmarks against the built package: `npm run bench` builds it
-// first. A group's first case is its baseline, the same work done with tarn
-// by hand, so the ratio column is the cost of the adapter. The table shows
-// each case's median time and allocation per unit (an acquire, or a run),
-// and its time relative to that baseline.
+// first. A group's first case is its baseline: fp-ts-pool 1.0.0, built on
+// tarn, installed as fp-ts-pool-v1. The ratio column is each case's time
+// relative to it. The table shows each case's median time and allocation per
+// unit (an acquire, or a run).
 //
 //   npm run bench -- [--filter <regex>] [--quick] [--save <file>] [--compare <file>]
 //
@@ -18,8 +18,8 @@ import * as E from "fp-ts/lib/Either.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
 import { pipe } from "fp-ts/lib/function.js";
 import { Bracket as B } from "fp-ts-bracket";
-import { Pool } from "tarn";
 import { pool, withPool } from "fp-ts-pool";
+import * as v1 from "fp-ts-pool-v1";
 
 const { values: args } = parseArgs({
   options: {
@@ -31,53 +31,17 @@ const { values: args } = parseArgs({
 });
 
 // ---------------------------------------------------------------------------
-// resources: creating, destroying and using one costs a resolved promise, so
-// what is measured is tarn's work and the adapter's
+// resources: acquiring, releasing and using one costs a resolved promise, so
+// what is measured is the pool's work
 
 let next = 0;
 const create = () => TE.right({ id: (next += 1) });
 const destroy = () => TE.right(undefined);
-const validate = () => TE.right(true);
 const use = (r) => TE.right(r.id);
 
-const nativeOptions = (max) => ({
-  create: () => Promise.resolve({ id: (next += 1) }),
-  destroy: () => Promise.resolve(),
-  min: 0,
-  max,
-});
-
-const options = (max) => ({ create, destroy, min: 0, max });
-
-/** one run of a pool: open it, do `work` with acquire, close it */
-const withTarn = async (max, work, extra = {}) => {
-  const tarn = new Pool({ ...nativeOptions(max), ...extra });
-  try {
-    return await work(tarn);
-  } finally {
-    await tarn.destroy();
-  }
-};
-
-/** take a resource from tarn, use it and give it back */
-const nativeUse = async (tarn) => {
-  const r = await tarn.acquire().promise;
-  try {
-    return r.id;
-  } finally {
-    tarn.release(r);
-  }
-};
-
-/** tarn in a bare B.Bracket: what fp-ts-bracket costs, without the adapter */
-const tarnBracket = (tarn) =>
-  B.Bracket(
-    () => tarn.acquire().promise.then(E.right),
-    (r) => () => {
-      tarn.release(r);
-      return Promise.resolve(E.right(undefined));
-    },
-  );
+/** the same resource, as 1.0.0's options and as 2.0's Bracket */
+const v1Options = (max) => ({ create, destroy, min: 0, max });
+const resource = B.Bracket(() => create()(), destroy);
 
 const useOnce = (acquire) => pipe(acquire(), B.use(use));
 
@@ -116,30 +80,40 @@ const groups = [
     n: ACQUIRES,
     cases: [
       [
-        "tarn by hand",
-        () =>
-          withTarn(1, async (tarn) => {
-            for (let i = 0; i < ACQUIRES; i++) {
-              await nativeUse(tarn);
-            }
-          }),
+        "1.0.0 withPool",
+        () => check(v1.withPool(v1Options(1))(sequential(ACQUIRES))),
       ],
       [
-        "tarn in a B.Bracket",
-        () =>
-          withTarn(1, (tarn) =>
-            check(sequential(ACQUIRES)(() => tarnBracket(tarn))),
-          ),
+        "withPool",
+        () => check(withPool(resource, { max: 1 })(sequential(ACQUIRES))),
       ],
-      ["withPool", () => check(withPool(options(1))(sequential(ACQUIRES)))],
       [
         "pool + B.use",
-        () => check(pipe(pool(options(1)), B.use(sequential(ACQUIRES)))),
+        () =>
+          check(pipe(pool(resource, { max: 1 }), B.use(sequential(ACQUIRES)))),
       ],
       [
-        "withPool, with validate",
+        "withPool, with timeout.use",
         () =>
-          check(withPool({ ...options(1), validate })(sequential(ACQUIRES))),
+          check(
+            withPool(resource, { max: 1, timeout: { use: 60_000 } })(
+              sequential(ACQUIRES),
+            ),
+          ),
+      ],
+      [
+        "withPool, no timeouts",
+        () =>
+          check(
+            withPool(resource, {
+              max: 1,
+              timeout: { acquire: Infinity, release: Infinity },
+            })(sequential(ACQUIRES)),
+          ),
+      ],
+      [
+        "no pool: a B.Bracket per job",
+        () => check(sequential(ACQUIRES)(() => resource)),
       ],
     ],
   },
@@ -148,15 +122,32 @@ const groups = [
     n: ACQUIRES,
     cases: [
       [
-        "tarn by hand",
+        "1.0.0 withPool",
+        () => check(v1.withPool(v1Options(max))(parallel(ACQUIRES))),
+      ],
+      [
+        "withPool",
+        () => check(withPool(resource, { max })(parallel(ACQUIRES))),
+      ],
+      [
+        "withPool, with timeout.use",
         () =>
-          withTarn(max, (tarn) =>
-            Promise.all(
-              Array.from({ length: ACQUIRES }, () => nativeUse(tarn)),
+          check(
+            withPool(resource, { max, timeout: { use: 60_000 } })(
+              parallel(ACQUIRES),
             ),
           ),
       ],
-      ["withPool", () => check(withPool(options(max))(parallel(ACQUIRES)))],
+      [
+        "withPool, no timeouts",
+        () =>
+          check(
+            withPool(resource, {
+              max,
+              timeout: { acquire: Infinity, release: Infinity },
+            })(parallel(ACQUIRES)),
+          ),
+      ],
     ],
   })),
   {
@@ -164,17 +155,18 @@ const groups = [
     n: RUNS,
     cases: [
       [
-        "tarn by hand",
+        "1.0.0 withPool",
         async () => {
+          const run = v1.withPool(v1Options(1))(useOnce);
           for (let i = 0; i < RUNS; i++) {
-            await withTarn(1, nativeUse);
+            await check(run);
           }
         },
       ],
       [
         "withPool",
         async () => {
-          const run = withPool(options(1))(useOnce);
+          const run = withPool(resource, { max: 1 })(useOnce);
           for (let i = 0; i < RUNS; i++) {
             await check(run);
           }

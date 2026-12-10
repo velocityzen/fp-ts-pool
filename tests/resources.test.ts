@@ -5,46 +5,47 @@ import * as TE from "fp-ts/lib/TaskEither.js";
 import { describe, expect, test } from "vitest";
 import { withPool } from "../lib/index.js";
 
+const recorded = <R>(value: R) => {
+  const released: Array<unknown> = [];
+  const resource = B.Bracket(TE.right(value), (r: R) =>
+    TE.fromIO(() => {
+      released.push(r);
+    }),
+  );
+  return { released, resource };
+};
+
 // tarn took a falsy create result for "the callback will deliver it" and
 // waited until the acquire timed out (MM-1198)
 describe("falsy resources", () => {
   test.each([0, -0, "", false, null, undefined, NaN, 0n])(
-    "hands out %s and destroys it",
+    "hands out %s and releases it",
     async (value) => {
-      const destroyed: Array<unknown> = [];
-      const run = withPool({
-        create: () => TE.right(value),
-        destroy: (resource) =>
-          TE.fromIO(() => {
-            destroyed.push(resource);
-          }),
-        min: 0,
-        max: 1,
-        acquireTimeoutMillis: 500,
-      })((acquire) =>
+      const { released, resource } = recorded(value);
+      const run = withPool(resource, { max: 1 })((acquire) =>
         pipe(
           acquire(),
-          B.use((resource) => TE.right(resource)),
+          B.use((r) => TE.right(r)),
         ),
       );
 
       expect(await run()).toStrictEqual(E.right(value));
-      expect(destroyed).toStrictEqual([value]);
+      expect(released).toStrictEqual([value]);
     },
   );
 
   test("reuses a falsy resource", async () => {
     let created = 0;
-    const sequential = withPool({
-      create: () =>
+    const sequential = withPool(
+      B.Bracket(
         TE.fromIO(() => {
           created += 1;
           return 0;
         }),
-      destroy: () => TE.right(undefined),
-      min: 0,
-      max: 1,
-    })((acquire) =>
+        () => TE.right(undefined),
+      ),
+      { max: 1 },
+    )((acquire) =>
       pipe(
         acquire(),
         B.use((a) => TE.right(a)),
@@ -62,24 +63,15 @@ describe("falsy resources", () => {
   });
 });
 
-// tarn finds a resource it gets back with ===, so NaN was never released,
+// tarn found a resource it got back with ===, so NaN was never released,
 // and the pool waited for it forever when it closed
 describe("resources that aren't unique", () => {
   test.each([
     ["NaN", NaN],
     ["the same object", { id: 1 }],
   ])("hands out %s twice at once and releases both", async (_, value) => {
-    const destroyed: Array<unknown> = [];
-    const run = withPool({
-      create: () => TE.right(value),
-      destroy: (resource) =>
-        TE.fromIO(() => {
-          destroyed.push(resource);
-        }),
-      min: 0,
-      max: 2,
-      acquireTimeoutMillis: 500,
-    })((acquire) =>
+    const { released, resource } = recorded(value);
+    const run = withPool(resource, { max: 2 })((acquire) =>
       pipe(
         B.sequenceT(acquire(), acquire()),
         B.use((pair) => TE.right(pair)),
@@ -87,6 +79,6 @@ describe("resources that aren't unique", () => {
     );
 
     expect(await run()).toStrictEqual(E.right([value, value]));
-    expect(destroyed).toStrictEqual([value, value]);
+    expect(released).toStrictEqual([value, value]);
   });
 });

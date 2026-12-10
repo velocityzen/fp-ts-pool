@@ -19,10 +19,7 @@ export default defineConfig(
       tseslint.configs.stylisticTypeChecked,
       {
         rules: {
-          "@typescript-eslint/array-type": "off",
-          "@typescript-eslint/prefer-function-type": "off",
-          "@typescript-eslint/require-await": "off",
-          "@typescript-eslint/no-empty-object-type": "off",
+          "@typescript-eslint/array-type": ["error", { default: "generic" }],
           "@typescript-eslint/no-unused-vars": [
             "error",
             {

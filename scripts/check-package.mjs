@@ -13,33 +13,29 @@ for (const entry of entries) {
   }
 }
 
-// a pool through each build, end to end: create, acquire, use, release,
-// destroy
+// a pool through each build, end to end: acquire a resource, lend it, use
+// it, give it back and release it
 for (const { withPool } of [
   await import("fp-ts-pool"),
   require("fp-ts-pool"),
 ]) {
   const log = [];
   let created = 0;
-  const withTestPool = withPool({
-    create: () => async () => {
-      created += 1;
-      log.push(`create ${created}`);
-      return { _tag: "Right", right: created };
-    },
-    destroy: (n) => async () => {
-      log.push(`destroy ${n}`);
-      return { _tag: "Right", right: undefined };
-    },
-    min: 0,
-    max: 1,
-  });
+  const resource = (use) => async () => {
+    created += 1;
+    const n = created;
+    log.push(`acquire ${n}`);
+    const result = await use(n)();
+    log.push(`release ${n}`);
+    return result;
+  };
+  const withTestPool = withPool(resource, { max: 1 });
 
   const result = await withTestPool((acquire) =>
     acquire()((n) => async () => ({ _tag: "Right", right: n })),
   )();
 
-  const expected = ["create 1", "destroy 1"];
+  const expected = ["acquire 1", "release 1"];
   if (
     result._tag !== "Right" ||
     result.right !== 1 ||

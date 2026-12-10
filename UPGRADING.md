@@ -1,3 +1,135 @@
+# Upgrading from 1.0 to 2.0
+
+2.0.0 drops tarn. The pool is built on fp-ts-bracket alone: you describe a
+resource as a `Bracket`, the one you'd write to use it without a pool, and
+the pool keeps up to `max` of them open and lends them out. Three timeouts
+remain, one for each step of a resource's life: acquiring it, using it and
+releasing it.
+
+- the resource is a `Bracket`, not `create` and `destroy`;
+- `pool` and `withPool` take it first, then `{ max, timeout }`;
+- `min`, `validate`, idle reaping, create retries and `log` are gone;
+- the pool's own failures are tagged values, not `Error`s;
+- `timeout.use` is new: a use that runs too long fails, and its resource is
+  released rather than reused;
+- the type parameters are `<E, R>`, as in fp-ts-bracket, not `<R, E>`;
+- tests with fake timers must fake `performance`;
+- fp-ts-bracket 1.0.1 is the lowest version.
+
+## Describe the resource as a Bracket
+
+1.0 took `create` and `destroy` as TaskEithers. 2.0 takes the bracket they
+make:
+
+```ts
+// 1.0
+const database = pool({
+  create: () => connect(url),
+  destroy: (connection) => connection.close(),
+  min: 0,
+  max: 10,
+});
+
+// 2.0
+const connection = B.Bracket(
+  () => connect(url),
+  (connection) => connection.close(),
+);
+const database = pool(connection, { max: 10 });
+```
+
+The bracket can be anything fp-ts-bracket builds: one made with
+`B.sequenceT` from two others, or one mapped with `B.map`, is acquired and
+released as one resource.
+
+**Spot it:** a call to `pool` or `withPool` with one argument, or
+`create` and `destroy` in its options.
+
+## Options
+
+| 1.0                                                 | 2.0                                                              |
+| --------------------------------------------------- | ---------------------------------------------------------------- |
+| `create`, `destroy`                                 | the resource's `Bracket`                                         |
+| `max`                                               | `max`                                                            |
+| `acquireTimeoutMillis`                              | `timeout.acquire`, 30000 by default                              |
+| `createTimeoutMillis`                               | `timeout.acquire` too                                            |
+| `destroyTimeoutMillis`                              | `timeout.release`, 5000 by default                               |
+|                                                     | `timeout.use`, none by default                                   |
+| `min`, `idleTimeoutMillis`, `reapIntervalMillis`    | gone: resources live until the pool closes                       |
+| `validate`                                          | gone                                                             |
+| `createRetryIntervalMillis`, `propagateCreateError` | gone: a failed acquire fails the oldest waiting acquire, at once |
+| `log`                                               | gone                                                             |
+
+A timeout may be `Infinity`, for none. Any other option is an
+`InvalidPoolOptions` Left when the pool opens.
+
+**Free resources stay open.** Without `min` and idle reaping, a resource
+the pool acquired stays open until the pool closes. Open the pool once
+around the program, as before, and choose `max` for the load you expect.
+
+**No `validate`.** Check a resource inside your `use`, and fail it: a use
+that fails gives its resource back like any other. To drop a resource that
+has gone bad, let its use time out with `timeout.use`, or close the pool
+and open another.
+
+**Spot it:** TypeScript reports every option 2.0 doesn't know.
+
+## Errors are tagged
+
+1.0's failures were `Error`s with a message. 2.0's are values with a
+`_tag`, which you can match:
+
+| 1.0 message                                              | 2.0                                               |
+| -------------------------------------------------------- | ------------------------------------------------- |
+| `fp-ts-pool: no resource after … ms, with … of … in use` | `{ _tag: "AcquireTimeout", timeout, inUse, max }` |
+| `fp-ts-pool: acquire after the pool closed`              | `{ _tag: "PoolClosed" }`                          |
+| `fp-ts-pool: the pool closed while an acquire waited`    | `{ _tag: "PoolClosed" }`                          |
+| `fp-ts-pool: destroy timed out`                          | `{ _tag: "ReleaseTimeout", timeout }`             |
+| an invalid option                                        | `{ _tag: "InvalidPoolOptions", message }`         |
+|                                                          | `{ _tag: "UseTimeout", timeout }`                 |
+
+The program is a `TaskEither<E | PoolError | …, A>`, where `PoolError` is
+their union, and `isPoolError` tells them from your own errors.
+
+**Spot it:** code that reads `.message` or matches on `instanceof Error`
+for the pool's failures.
+
+## A use can time out
+
+`timeout.use` is new. A use that runs longer fails at once with
+`UseTimeout`, and the pool stops counting its resource: another acquire can
+have a new one. The use isn't stopped, as nothing in a TaskEither can stop
+it, and its resource is released, not reused, when the use ends.
+
+## Type parameters are `<E, R>`
+
+`WithPool<R, E>` is now `WithPool<E, R>`, error first, as in `Bracket<E, R>`.
+`WithPoolOptions` is now `PoolOptions`, which has no type parameters.
+
+**Spot it:** TypeScript reports each one.
+
+## Fake timers must fake `performance`
+
+The pool sets one timer for each timeout and reads the time with
+`performance.now()` to tell which acquires and uses are due. Vitest's
+`vi.useFakeTimers()` and Jest's modern fake timers fake it by default. If
+you list what to fake, add `performance`:
+
+```ts
+vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+```
+
+**Spot it:** a test with fake timers in which a timeout never fires.
+
+## fp-ts-bracket 1.0.1
+
+2.0.0 needs fp-ts-bracket 1.0.1 or later, which releases a resource when
+the use fails with a value that throws as it's looked at:
+
+```
+npm install fp-ts-bracket@^1.0.1
+```
+
 # Upgrading from 0.1 to 1.0
 
 1.0.0 keeps every export of 0.1.2: `withPool`, `WithPoolOptions` and

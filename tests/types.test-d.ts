@@ -4,10 +4,12 @@ import * as TE from "fp-ts/lib/TaskEither.js";
 import { describe, expectTypeOf, test } from "vitest";
 import {
   type Acquire,
+  isPoolError,
   pool,
+  type PoolError,
+  type PoolOptions,
   withPool,
   type WithPool,
-  type WithPoolOptions,
 } from "../lib/index.js";
 
 interface Connection {
@@ -20,43 +22,16 @@ interface DbError {
 
 declare const connect: TE.TaskEither<DbError, Connection>;
 declare const disconnect: (c: Connection) => TE.TaskEither<DbError, void>;
+const connection = B.Bracket(connect, disconnect);
 
 describe("withPool", () => {
-  test("defaults to Error, as in 0.1", () => {
-    const withDb = withPool({
-      create: (): TE.TaskEither<Error, Connection> => TE.right({ id: 1 }),
-      destroy: () => TE.right(undefined),
-      min: 0,
-      max: 1,
-    });
-
-    expectTypeOf(withDb).toEqualTypeOf<WithPool<Connection>>();
-    expectTypeOf(withDb)
-      .parameter(0)
-      .parameter(0)
-      .toEqualTypeOf<() => B.Bracket<Error, Connection>>();
-
-    // an explicit result type still compiles, as in 0.1
-    const run = withDb<number>((acquire) =>
-      pipe(
-        acquire(),
-        B.use((c) => TE.right(c.id)),
-      ),
-    );
-    expectTypeOf(run).toEqualTypeOf<TE.TaskEither<Error, number>>();
-  });
-
-  test("joins the factory's, the pool's and fn's error types", () => {
-    const withDb = withPool({
-      create: () => connect,
-      destroy: disconnect,
-      min: 0,
-      max: 1,
-    });
+  test("joins the resource's, the pool's and fn's error types", () => {
+    const withDb = withPool(connection, { max: 1 });
+    expectTypeOf(withDb).toEqualTypeOf<WithPool<DbError, Connection>>();
 
     const run = withDb((acquire) => {
       expectTypeOf(acquire).toEqualTypeOf<
-        Acquire<DbError | Error, Connection>
+        Acquire<DbError | PoolError, Connection>
       >();
 
       return pipe(
@@ -68,57 +43,70 @@ describe("withPool", () => {
     });
 
     expectTypeOf(run).toEqualTypeOf<
-      TE.TaskEither<DbError | Error | "negative", number>
+      TE.TaskEither<DbError | PoolError | "negative", number>
     >();
   });
 
-  test("a create that can't fail adds nothing but Error", () => {
-    const run = withPool({
-      create: () => TE.right(1),
-      destroy: () => TE.right(undefined),
-      min: 0,
-      max: 1,
-    })((acquire) =>
+  test("a resource that can't fail adds nothing but PoolError", () => {
+    const run = withPool(B.of(1), { max: 1 })((acquire) =>
       pipe(
         acquire(),
         B.use((n) => TE.right(n)),
       ),
     );
 
-    expectTypeOf(run).toEqualTypeOf<TE.TaskEither<Error, number>>();
+    expectTypeOf(run).toEqualTypeOf<TE.TaskEither<PoolError, number>>();
+  });
+
+  test("an explicit result type still compiles", () => {
+    const run = withPool(connection, { max: 1 })<number>((acquire) =>
+      pipe(
+        acquire(),
+        B.use((c) => TE.right(c.id)),
+      ),
+    );
+    expectTypeOf(run).toEqualTypeOf<
+      TE.TaskEither<DbError | PoolError, number>
+    >();
   });
 });
 
 describe("pool", () => {
   test("is a Bracket of the acquire function", () => {
-    const db = pool({
-      create: () => connect,
-      destroy: disconnect,
-      max: 1,
-      min: 0,
-    });
+    const db = pool(connection, { max: 1 });
 
     expectTypeOf(db).toEqualTypeOf<
-      B.Bracket<DbError | Error, Acquire<DbError | Error, Connection>>
+      B.Bracket<DbError | PoolError, Acquire<DbError | PoolError, Connection>>
     >();
     expectTypeOf<B.ResourceOf<typeof db>>().toEqualTypeOf<
-      Acquire<DbError | Error, Connection>
+      Acquire<DbError | PoolError, Connection>
     >();
+  });
+
+  test("takes a Bracket, not the options of 1.0", () => {
+    // @ts-expect-error -- the resource is a Bracket now
+    pool({ create: () => connect, destroy: disconnect, max: 1 }, { max: 1 });
   });
 });
 
-describe("WithPoolOptions", () => {
-  test("requires create, destroy, min and max", () => {
-    expectTypeOf<WithPoolOptions<number>>().toHaveProperty("create");
-    expectTypeOf<WithPoolOptions<number>>().toHaveProperty("min");
+describe("PoolOptions", () => {
+  test("requires max; the timeouts are optional", () => {
+    const options = (o: PoolOptions) => o;
 
-    const options = (o: WithPoolOptions<number>) => o;
-
+    options({ max: 1 });
+    options({ max: 1, timeout: { acquire: 1, use: Infinity } });
     // @ts-expect-error -- max is required
-    options({
-      create: () => TE.right(1),
-      destroy: () => TE.right(undefined),
-      min: 0,
-    });
+    options({ timeout: {} });
+    // @ts-expect-error -- 1.0's options are gone
+    options({ max: 1, acquireTimeoutMillis: 1 });
+  });
+});
+
+describe("isPoolError", () => {
+  test("narrows a joined error to the pool's", () => {
+    const error = null as unknown as DbError | PoolError;
+    if (isPoolError(error)) {
+      expectTypeOf(error).toEqualTypeOf<PoolError>();
+    }
   });
 });

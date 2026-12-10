@@ -1,83 +1,699 @@
 /**
- * A pool of resources for fp-ts, built on [tarn](https://github.com/vincit/tarn.js).
- * Each resource is handed out as a Bracket, so it goes back to the pool
- * however its `use` ends, and the pool is itself a Bracket, which destroys
- * every resource when it's released.
+ * A pool of resources for fp-ts, built on
+ * [fp-ts-bracket](https://github.com/velocityzen/fp-ts-bracket). You
+ * describe a resource as a Bracket, as you would without a pool. The pool
+ * acquires one when a caller needs it and none is free, lends each to one
+ * caller at a time, and releases them all when it closes. A loan is a
+ * Bracket, so the resource comes back however its `use` ends, and so is the
+ * pool, so it combines with other brackets.
  *
- * A pool lives for one run of its TaskEither: each run creates it and
- * destroys it when `fn` settles. Run it once, around the program, rather
- * than once per request.
+ * A pool lives for one run of its TaskEither: each run starts with no
+ * resources and releases every one once `fn` settles. Run it once, around
+ * the program, rather than once per request.
  *
  * @since 0.1.0
  */
 import { Bracket as B } from "fp-ts-bracket";
 import * as E from "fp-ts/lib/Either.js";
 import { pipe } from "fp-ts/lib/function.js";
-import * as IOE from "fp-ts/lib/IOEither.js";
-import * as TE from "fp-ts/lib/TaskEither.js";
-import { Pool, TimeoutError } from "tarn";
-import {
-  attempt,
-  box,
-  type Box,
-  Carrier,
-  describe,
-  type Failure,
-  left,
-  reason,
-} from "./internal.js";
+import type * as TE from "fp-ts/lib/TaskEither.js";
+import { attempt, type Failure, type Outcome, rethrow } from "./internal.js";
 
-// tarn's index doesn't export PoolOptions, so take it from the constructor
-// rather than from tarn/dist/Pool, which the declarations would then import
-type PoolOptions<R> = ConstructorParameters<typeof Pool<R>>[0];
+// lib builds without DOM or Node types; every host has these
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(timer: unknown): void;
+declare const performance: { readonly now: () => number };
+
+// -------------------------------------------------------------------------
+// options
 
 /**
- * What a pool needs: how to create, destroy and check a resource, as
- * TaskEithers, and tarn's other options, which pass through unchanged.
+ * How long each step may take, in milliseconds; `Infinity` is no limit.
  *
- * - `min` and `max` bound how many resources the pool keeps. Resources are
- *   created on demand, so `min` only stops idle ones from being destroyed.
- * - `acquireTimeoutMillis` (30 s) bounds how long an acquire waits,
- *   `createTimeoutMillis` (30 s) how long a create may take, and
- *   `destroyTimeoutMillis` (5 s) how long a destroy may take.
- * - `idleTimeoutMillis` (30 s) and `reapIntervalMillis` (1 s) control how
- *   free resources above `min` are destroyed.
- * - `log` hears tarn's warnings and every destroy that fails.
+ * A TaskEither can't be stopped, so a step that runs out of time is
+ * abandoned rather than cancelled: it stops counting towards `max`, the pool
+ * no longer waits for it when it closes, and whatever it holds is released
+ * when it ends. Nothing hears how that release goes.
+ *
+ * A pool sets one timer for each timeout, for whatever is due first, and
+ * reads the time with `performance.now()`: fake timers in tests must fake
+ * `performance` too, as Vitest's and Jest's do by default.
  *
  * @category model
- * @since 0.1.0
+ * @since 2.0.0
  */
-export interface WithPoolOptions<R, E = Error> extends Omit<
-  PoolOptions<R>,
-  "create" | "destroy" | "validate" | "propagateCreateError"
-> {
+export interface Timeouts {
   /**
-   * Creates a resource. A Left fails the acquire that waits for it, and a
-   * throw or a rejection makes it reject.
+   * How long an acquire waits for a resource, 30 s by default. The
+   * resource's own acquire gets as long: one that takes longer is abandoned,
+   * and its resource released as soon as it arrives.
    */
-  readonly create: () => TE.TaskEither<E, R>;
+  readonly acquire?: number;
   /**
-   * Destroys a resource. The pool destroys every resource when it closes, and
-   * idle and invalid ones before that. Every failure is recorded, and the
-   * first fails the pool's release once all the others are destroyed.
-   *
-   * The release waits up to `destroyTimeoutMillis` for destroys still
-   * running. A create that outlives `createTimeoutMillis` and is still
-   * running when the pool closes has its resource destroyed when it
-   * arrives, after the release; only `log` hears if that fails.
+   * How long a caller may use a resource, with no limit by default. Past it,
+   * the caller's TaskEither fails with `UseTimeout` at once, and the use is
+   * abandoned: its resource is released when the use ends, never reused.
    */
-  readonly destroy: (resource: R) => TE.TaskEither<E, void>;
+  readonly use?: number;
   /**
-   * Checks a free resource before it's handed out. On `false`, a Left, a
-   * throw or a rejection, the pool destroys it and tries another.
+   * How long a resource's release may take when the pool closes, 5 s by
+   * default. Past it, the pool stops waiting and fails with
+   * `ReleaseTimeout`.
    */
-  readonly validate?: (resource: R) => TE.TaskEither<E, boolean>;
+  readonly release?: number;
+}
+
+/**
+ * How many resources the pool may hold, and how long each step may take.
+ *
+ * @category model
+ * @since 2.0.0
+ */
+export interface PoolOptions {
   /**
-   * Whether a failed create fails the acquire waiting for it at once (`true`,
-   * the default here) or is retried every `createRetryIntervalMillis` until
-   * the acquire times out (`false`, tarn's default).
+   * The most resources that may exist at once, counting those being
+   * acquired, lent, free or released: a whole number, at least 1.
    */
-  readonly propagateCreateError?: boolean;
+  readonly max: number;
+  readonly timeout?: Timeouts;
+}
+
+const defaults = { acquire: 30_000, use: Infinity, release: 5_000 } as const;
+
+type Step = keyof typeof defaults;
+
+function isStep(key: string): key is Step {
+  return key in defaults;
+}
+
+/**
+ * The longest a timer can wait. Node, and browsers, run a longer one after
+ * 1 ms, so only `Infinity`, which sets no timer, may be longer.
+ */
+const longestTimer = 2 ** 31 - 1;
+
+/** What's wrong with the arguments, if anything. */
+function invalid(resource: unknown, options: unknown): string | undefined {
+  if (typeof resource !== "function") {
+    return "the resource must be a Bracket";
+  }
+  if (typeof options !== "object" || options === null) {
+    return "the options must be an object";
+  }
+
+  const { max, timeout = {}, ...rest } = options as Record<string, unknown>;
+  const unknown = Object.keys(rest).at(0);
+  if (unknown !== undefined) {
+    return `unknown option ${unknown}`;
+  }
+  if (typeof max !== "number" || !Number.isInteger(max) || max < 1) {
+    return `max must be a whole number, at least 1, not ${String(max)}`;
+  }
+  if (typeof timeout !== "object" || timeout === null) {
+    return "timeout must be an object";
+  }
+
+  for (const [key, ms] of Object.entries(timeout)) {
+    if (!isStep(key)) {
+      return `unknown timeout ${key}`;
+    }
+    if (
+      ms !== undefined &&
+      (typeof ms !== "number" ||
+        !(ms >= 0 && (ms <= longestTimer || ms === Infinity)))
+    ) {
+      return `timeout.${key} must be from 0 to ${String(longestTimer)} ms, or Infinity, not ${String(ms)}`;
+    }
+  }
+
+  return undefined;
+}
+
+// -------------------------------------------------------------------------
+// errors
+
+/**
+ * An acquire waited `timeout` ms without getting a resource, while `inUse`
+ * of the pool's `max` were lent out.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export interface AcquireTimeout {
+  readonly _tag: "AcquireTimeout";
+  readonly timeout: number;
+  readonly inUse: number;
+  readonly max: number;
+}
+
+/**
+ * A use ran past `timeout` ms. Its resource is released when it ends.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export interface UseTimeout {
+  readonly _tag: "UseTimeout";
+  readonly timeout: number;
+}
+
+/**
+ * A release ran past `timeout` ms while the pool closed.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export interface ReleaseTimeout {
+  readonly _tag: "ReleaseTimeout";
+  readonly timeout: number;
+}
+
+/**
+ * An acquire came after the pool closed, or was still waiting when it did.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export interface PoolClosed {
+  readonly _tag: "PoolClosed";
+}
+
+/**
+ * `pool` was given something it can't use, as `message` says. It's a Left
+ * when the TaskEither runs, not a throw.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export interface InvalidPoolOptions {
+  readonly _tag: "InvalidPoolOptions";
+  readonly message: string;
+}
+
+/**
+ * What the pool itself fails with. It joins the error type of the resource,
+ * and of the functions you give `B.use`.
+ *
+ * @category errors
+ * @since 2.0.0
+ */
+export type PoolError =
+  | AcquireTimeout
+  | UseTimeout
+  | ReleaseTimeout
+  | PoolClosed
+  | InvalidPoolOptions;
+
+const poolErrors: ReadonlySet<unknown> = new Set<PoolError["_tag"]>([
+  "AcquireTimeout",
+  "UseTimeout",
+  "ReleaseTimeout",
+  "PoolClosed",
+  "InvalidPoolOptions",
+]);
+
+/**
+ * Whether `error` is one of the pool's own, by its `_tag`, to tell them from
+ * the errors of your resources and functions.
+ *
+ * @example
+ * import * as E from 'fp-ts/Either'
+ * import * as TE from 'fp-ts/TaskEither'
+ * import { Bracket as B } from 'fp-ts-bracket'
+ * import { isPoolError, withPool } from 'fp-ts-pool'
+ *
+ * const program = withPool(B.of(1), { max: 1 })(() => TE.left(new Error('boom')))
+ *
+ * void program().then((result) => {
+ *   assert.ok(E.isLeft(result))
+ *   assert.strictEqual(isPoolError(result.left), false)
+ * })
+ *
+ * @category refinements
+ * @since 2.0.0
+ */
+export const isPoolError = (error: unknown): error is PoolError =>
+  typeof error === "object" &&
+  error !== null &&
+  poolErrors.has((error as { readonly _tag?: unknown })._tag);
+
+const closed: E.Either<PoolClosed, never> = E.left({ _tag: "PoolClosed" });
+
+// -------------------------------------------------------------------------
+// state
+
+/** A resource the pool holds, by running its bracket until it retires it. */
+interface Resource<E, R> {
+  readonly value: R;
+  /** ends the bracket's use, so that it releases the resource */
+  readonly retire: () => void;
+  /** hears how the bracket ended, once retired */
+  released: (outcome: Outcome<E, void>) => void;
+}
+
+/**
+ * Something that times out. Everything in one list waits as long, and joins
+ * it as it starts, so the oldest times out first: one timer, set for the
+ * oldest, serves the whole list.
+ */
+interface Timed {
+  /** when it times out, by `performance.now()` */
+  readonly deadline: number;
+  readonly expire: () => void;
+  older: Timed | undefined;
+  newer: Timed | undefined;
+}
+
+/** What waits for one timeout, oldest first, and the timer for it. */
+interface Deadlines {
+  readonly timeout: number;
+  oldest: Timed | undefined;
+  newest: Timed | undefined;
+  /**
+   * set for the oldest, or for one that has since left: it then finds the
+   * oldest, and is set again
+   */
+  timer: unknown;
+}
+
+/** An acquire waiting for a resource. */
+interface Waiter<E, R> extends Timed {
+  readonly resolve: (taken: E.Either<E | PoolError, Resource<E, R>>) => void;
+  readonly reject: (defect: unknown) => void;
+  next: Waiter<E, R> | undefined;
+}
+
+/** One run of a pool. */
+interface State<E, R> {
+  readonly resource: B.Bracket<E, R>;
+  readonly max: number;
+  closing: boolean;
+  /** free resources; the last one back goes out first */
+  readonly free: Array<Resource<E, R>>;
+  /** waiting acquires, oldest first */
+  first: Waiter<E, R> | undefined;
+  last: Waiter<E, R> | undefined;
+  waiting: number;
+  /** waiting acquires and the resources' acquires, which time out alike */
+  readonly acquires: Deadlines;
+  readonly uses: Deadlines;
+  /** releases as the pool closes */
+  readonly releases: Deadlines;
+  /** resources being acquired, but for those abandoned */
+  creating: number;
+  /** resources free or lent, but for those whose use was abandoned */
+  live: number;
+  /** resources being released as the pool closes */
+  releasing: number;
+  /** the first release that failed */
+  failure: Failure<E | PoolError> | undefined;
+  /** resolves close once nothing counts towards max */
+  drained: (() => void) | undefined;
+}
+
+function ignore(): void {
+  // nothing to do
+}
+
+// -------------------------------------------------------------------------
+// timeouts
+
+function deadlines(timeout: number): Deadlines {
+  return {
+    timeout,
+    oldest: undefined,
+    newest: undefined,
+    timer: undefined,
+  };
+}
+
+/** `list.timeout` from now; with no timeout, there's no need to look. */
+function due(list: Deadlines): number {
+  return list.timeout === Infinity
+    ? Infinity
+    : performance.now() + list.timeout;
+}
+
+/** A deadline `list.timeout` from now, which calls `expire` if it passes. */
+function deadline(list: Deadlines, expire: () => void): Timed {
+  return {
+    deadline: due(list),
+    expire,
+    older: undefined,
+    newer: undefined,
+  };
+}
+
+/** Starts waiting for `timed`'s deadline, unless the list never times out. */
+function track(list: Deadlines, timed: Timed): void {
+  if (list.timeout === Infinity) {
+    return;
+  }
+
+  if (list.newest === undefined) {
+    list.oldest = timed;
+  } else {
+    list.newest.newer = timed;
+    timed.older = list.newest;
+  }
+
+  list.newest = timed;
+  // with no timer set, the list was empty, and `timed` is the oldest
+  if (list.timer === undefined) {
+    list.timer = setTimeout(() => {
+      fire(list);
+    }, list.timeout);
+  }
+}
+
+/** Stops waiting for `timed`'s deadline, if the list still waits for it. */
+function untrack(list: Deadlines, timed: Timed): void {
+  const { older, newer } = timed;
+  if (list.oldest === timed) {
+    list.oldest = newer;
+  } else if (older === undefined) {
+    // not in the list: it never times out, or it has left
+    return;
+  } else {
+    older.newer = newer;
+  }
+
+  if (newer === undefined) {
+    list.newest = older;
+  } else {
+    newer.older = older;
+  }
+
+  timed.older = undefined;
+  timed.newer = undefined;
+}
+
+/**
+ * Expires everything past its deadline, oldest first, and sets the timer
+ * for the next. Only what was there when the timer fired expires: what
+ * starts meanwhile waits for the next timer, even with a timeout of 0.
+ */
+function fire(list: Deadlines): void {
+  const now = performance.now();
+  const last = list.newest;
+  let timed = list.oldest;
+  // list.timer still names the timer that fired, so that what an expiry
+  // starts sets no timer of its own: the one set below serves it
+  while (timed !== undefined && timed.deadline <= now) {
+    untrack(list, timed);
+    timed.expire();
+    timed = timed === last ? undefined : list.oldest;
+  }
+
+  const next = list.oldest;
+  list.timer =
+    next === undefined
+      ? undefined
+      : setTimeout(() => {
+          fire(list);
+        }, next.deadline - now);
+}
+
+function stop(list: Deadlines): void {
+  clearTimeout(list.timer);
+  list.timer = undefined;
+}
+
+// -------------------------------------------------------------------------
+// waiting acquires
+
+function enqueue<E, R>(state: State<E, R>, waiter: Waiter<E, R>): void {
+  if (state.last === undefined) {
+    state.first = waiter;
+  } else {
+    state.last.next = waiter;
+  }
+  state.last = waiter;
+  state.waiting += 1;
+}
+
+/** Takes the oldest waiting acquire off the queue. */
+function shift<E, R>(state: State<E, R>): Waiter<E, R> | undefined {
+  const waiter = state.first;
+  if (waiter !== undefined) {
+    state.first = waiter.next;
+    if (state.first === undefined) {
+      state.last = undefined;
+    }
+    state.waiting -= 1;
+    untrack(state.acquires, waiter);
+  }
+  return waiter;
+}
+
+// -------------------------------------------------------------------------
+// resources
+
+/** Lets close end once nothing counts towards `max`. */
+function settle<E, R>(state: State<E, R>): void {
+  const { drained } = state;
+  if (
+    drained !== undefined &&
+    state.creating + state.live + state.releasing === 0
+  ) {
+    state.drained = undefined;
+    // nothing is left to time out
+    stop(state.acquires);
+    stop(state.uses);
+    stop(state.releases);
+    drained();
+  }
+}
+
+/** Starts acquiring resources for the acquires waiting, up to `max`. */
+function grow<E, R>(state: State<E, R>): void {
+  while (
+    state.waiting > state.creating &&
+    state.creating + state.live + state.releasing < state.max
+  ) {
+    create(state);
+  }
+}
+
+/**
+ * Runs the resource's bracket with a `use` that hands the resource to the
+ * pool and only ends when the pool retires it.
+ */
+function create<E, R>(state: State<E, R>): void {
+  let resource: Resource<E, R> | undefined;
+  let abandoned = false;
+
+  state.creating += 1;
+  const timed = deadline(state.acquires, () => {
+    abandoned = true;
+    state.creating -= 1;
+    grow(state);
+    settle(state);
+  });
+  track(state.acquires, timed);
+
+  const hold =
+    (value: R): TE.TaskEither<E, void> =>
+    () =>
+      new Promise((resolve) => {
+        // a bracket that calls use again gets nothing more from the pool
+        if (resource !== undefined) {
+          resolve(E.right(undefined));
+          return;
+        }
+
+        resource = {
+          value,
+          retire: () => {
+            resolve(E.right(undefined));
+          },
+          released: ignore,
+        };
+        if (abandoned) {
+          resource.retire();
+          return;
+        }
+
+        untrack(state.acquires, timed);
+        state.creating -= 1;
+        state.live += 1;
+        deliver(state, resource);
+      });
+
+  void attempt(() => state.resource(hold)).then((outcome) => {
+    if (resource !== undefined) {
+      resource.released(outcome);
+      return;
+    }
+    if (abandoned) {
+      return;
+    }
+
+    // the acquire failed: the oldest acquire waiting hears of it
+    untrack(state.acquires, timed);
+    state.creating -= 1;
+    const waiter = shift(state);
+    if (waiter !== undefined) {
+      if (outcome._tag === "Left") {
+        waiter.resolve(outcome);
+      } else {
+        waiter.reject(
+          outcome._tag === "Defect"
+            ? outcome.defect
+            : new Error("fp-ts-pool: the resource's bracket never called use"),
+        );
+      }
+    }
+    grow(state);
+    settle(state);
+  });
+}
+
+/** Hands a resource to the oldest acquire waiting, or frees it. */
+function deliver<E, R>(state: State<E, R>, resource: Resource<E, R>): void {
+  if (state.closing) {
+    release(state, resource);
+    return;
+  }
+
+  const waiter = shift(state);
+  if (waiter === undefined) {
+    state.free.push(resource);
+  } else {
+    waiter.resolve(E.right(resource));
+  }
+}
+
+/** Releases a resource as the pool closes, and waits up to the timeout. */
+function release<E, R>(state: State<E, R>, resource: Resource<E, R>): void {
+  const { releases } = state;
+  const done = (failure: Failure<E | PoolError> | undefined) => {
+    resource.released = ignore;
+    state.releasing -= 1;
+    state.failure ??= failure;
+    settle(state);
+  };
+  const timed = deadline(releases, () => {
+    done({
+      _tag: "Left",
+      left: { _tag: "ReleaseTimeout", timeout: releases.timeout },
+    });
+  });
+
+  state.live -= 1;
+  state.releasing += 1;
+  track(releases, timed);
+  resource.released = (outcome) => {
+    untrack(releases, timed);
+    done(outcome._tag === "Right" ? undefined : outcome);
+  };
+  resource.retire();
+}
+
+// -------------------------------------------------------------------------
+// loans
+
+/** Waits for a resource; there's none free. */
+function wait<E, R>(
+  state: State<E, R>,
+): Promise<E.Either<E | PoolError, Resource<E, R>>> {
+  if (state.closing) {
+    return Promise.resolve(closed);
+  }
+
+  return new Promise((resolve, reject) => {
+    const { acquires } = state;
+    const waiter: Waiter<E, R> = {
+      deadline: due(acquires),
+      expire: () => {
+        // the oldest acquire times out first, so this one is at the front
+        shift(state);
+        resolve(
+          E.left({
+            _tag: "AcquireTimeout",
+            timeout: acquires.timeout,
+            inUse: state.live,
+            max: state.max,
+          }),
+        );
+      },
+      older: undefined,
+      newer: undefined,
+      resolve,
+      reject,
+      next: undefined,
+    };
+    enqueue(state, waiter);
+    track(acquires, waiter);
+    grow(state);
+  });
+}
+
+/** Runs `use` with a resource, and gives the resource back once it ends. */
+function lend<E, R, T>(
+  state: State<E, R>,
+  resource: Resource<E, R>,
+  use: (resource: R) => TE.TaskEither<E | PoolError, T>,
+): Promise<E.Either<E | PoolError, T>> {
+  let used: Promise<E.Either<E | PoolError, T>>;
+  try {
+    used = use(resource.value)();
+  } catch (defect) {
+    used = Promise.resolve().then(() => {
+      throw defect;
+    });
+  }
+
+  const { uses } = state;
+  if (uses.timeout === Infinity) {
+    return used.then(
+      (result) => {
+        deliver(state, resource);
+        return result;
+      },
+      (defect: unknown) => {
+        deliver(state, resource);
+        throw defect;
+      },
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    let late = false;
+    const timed = deadline(uses, () => {
+      late = true;
+      state.live -= 1;
+      grow(state);
+      settle(state);
+      resolve(E.left({ _tag: "UseTimeout", timeout: uses.timeout }));
+    });
+    track(uses, timed);
+
+    // once a use timed out, its resource is released, not lent again
+    const back = (): boolean => {
+      if (late) {
+        resource.retire();
+        return false;
+      }
+      untrack(uses, timed);
+      deliver(state, resource);
+      return true;
+    };
+    used.then(
+      (result) => {
+        if (back()) {
+          resolve(result);
+        }
+      },
+      (defect: unknown) => {
+        if (back()) {
+          // a defect passes through as it is, whatever it is
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          reject(defect);
+        }
+      },
+    );
+  });
 }
 
 /**
@@ -89,319 +705,100 @@ export interface WithPoolOptions<R, E = Error> extends Omit<
  */
 export type Acquire<E, R> = () => B.Bracket<E, R>;
 
-/** One run of the pool: the tarn pool and what went wrong in it. */
-interface State<R, E> {
-  readonly tarn: Pool<Box<R>>;
-  readonly max: number;
-  readonly destroyTimeoutMillis: number;
-  closed: boolean;
-  /** destroys still running, by resource, but for those tarn gave up on */
-  readonly destroying: Map<Box<R>, Promise<void>>;
-  /** the last create that failed, unless one has succeeded since */
-  lastCreateFailure: Failure<E> | undefined;
-  /** the first destroy that failed */
-  destroyFailure: Failure<E | Error> | undefined;
-  /** records a destroy that failed, and tells log */
-  readonly recordDestroyFailure: (failure: Failure<E | Error>) => void;
+function lender<E, R>(state: State<E, R>): Acquire<E | PoolError, R> {
+  function loan<T>(
+    use: (resource: R) => TE.TaskEither<E | PoolError, T>,
+  ): TE.TaskEither<E | PoolError, T> {
+    return () => {
+      // nothing is free while the pool closes
+      const resource = state.free.pop();
+      return resource === undefined
+        ? wait(state).then((taken) =>
+            E.isLeft(taken) ? taken : lend(state, taken.right, use),
+          )
+        : lend(state, resource, use);
+    };
+  }
+
+  return () => loan;
+}
+
+// -------------------------------------------------------------------------
+// the pool
+
+function open<E, R>(
+  resource: B.Bracket<E, R>,
+  options: PoolOptions,
+): TE.TaskEither<PoolError, State<E, R>> {
+  return () => {
+    const message = invalid(resource, options);
+    if (message !== undefined) {
+      return Promise.resolve(E.left({ _tag: "InvalidPoolOptions", message }));
+    }
+
+    const timeout = options.timeout ?? {};
+    return Promise.resolve(
+      E.right({
+        resource,
+        max: options.max,
+        closing: false,
+        free: [],
+        first: undefined,
+        last: undefined,
+        waiting: 0,
+        acquires: deadlines(timeout.acquire ?? defaults.acquire),
+        uses: deadlines(timeout.use ?? defaults.use),
+        releases: deadlines(timeout.release ?? defaults.release),
+        creating: 0,
+        live: 0,
+        releasing: 0,
+        failure: undefined,
+        drained: undefined,
+      }),
+    );
+  };
 }
 
 /**
- * The longest a timer can wait. Node, and browsers, run a longer one after
- * 1 ms, so a timeout of `Infinity` would expire at once.
+ * Turns away new acquires, fails those waiting, releases every resource as
+ * it comes back, and fails with the first release that failed.
  */
-const longestTimer = 2 ** 31 - 1;
+function close<E, R>(state: State<E, R>): TE.TaskEither<E | PoolError, void> {
+  return async () => {
+    state.closing = true;
 
-/** the options tarn sets timers with; idleTimeoutMillis it only compares */
-const timerOptions = [
-  "acquireTimeoutMillis",
-  "createTimeoutMillis",
-  "destroyTimeoutMillis",
-  "reapIntervalMillis",
-  "createRetryIntervalMillis",
-] as const;
-
-const open = <R, E>(
-  options: WithPoolOptions<R, E>,
-): TE.TaskEither<Error, State<R, E>> =>
-  TE.fromIOEither(IOE.tryCatch(() => createState(options), E.toError));
-
-function createState<R, E>({
-  create,
-  destroy,
-  validate,
-  propagateCreateError = true,
-  log,
-  ...options
-}: WithPoolOptions<R, E>): State<R, E> {
-  for (const name of timerOptions) {
-    const ms = options[name];
-    if (ms !== undefined && ms > longestTimer) {
-      throw new Error(
-        `fp-ts-pool: ${name} can be at most ${String(longestTimer)} ms, the longest a timer can wait, not ${String(ms)}`,
-      );
+    for (
+      let waiter = shift(state);
+      waiter !== undefined;
+      waiter = shift(state)
+    ) {
+      waiter.resolve(closed);
     }
-  }
 
-  // A log that throws mustn't break the pool: tarn calls it inside its
-  // promise chains, where a throw leaves a resource in use and the pool
-  // unable to close
-  const tell =
-    log === undefined
-      ? undefined
-      : (message: string) => {
-          try {
-            log(message);
-          } catch {
-            // nothing to tell it with
-          }
-        };
-
-  const recordDestroyFailure = (failure: Failure<E | Error>) => {
-    state.destroyFailure ??= failure;
-    tell?.(`fp-ts-pool: destroy failed: ${describe(reason(failure))}`);
-  };
-
-  const tarn = new Pool<Box<R>>({
-    ...options,
-    log: tell,
-    propagateCreateError,
-    create: () =>
-      attempt(create).then((outcome) => {
-        if (outcome._tag === "Right") {
-          state.lastCreateFailure = undefined;
-          return box(outcome.right);
-        }
-
-        state.lastCreateFailure = outcome;
-        throw new Carrier(outcome);
-      }),
-    // Never rejects: tarn ignores the promise when it destroys a resource
-    // whose create outlived createTimeoutMillis, so a rejection there would
-    // be unhandled. Failures are recorded and reported when the pool closes,
-    // which waits for the destroys still running.
-    destroy: (resource) => {
-      const destroying = attempt(() => destroy(resource.value)).then(
-        (outcome) => {
-          state.destroying.delete(resource);
-          if (outcome._tag !== "Right") {
-            recordDestroyFailure(outcome);
-          }
-        },
-      );
-      state.destroying.set(resource, destroying);
-      return destroying;
-    },
-    validate: validate === undefined ? undefined : validator(validate),
-  });
-
-  // tarn starts reaping when a validation succeeds, even while it closes,
-  // after it stopped reaping. The interval then destroys free resources a
-  // second time while tarn destroys them, and keeps Node alive until its
-  // next tick. Once the pool closes, nothing needs reaping
-  const startReaping = tarn._startReaping.bind(tarn);
-  tarn._startReaping = () => {
-    if (!state.closed) {
-      startReaping();
+    for (const resource of state.free.splice(0)) {
+      release(state, resource);
     }
-  };
 
-  // a destroy that outlives destroyTimeoutMillis is abandoned by tarn, which
-  // reports it here and nowhere else
-  tarn.on("destroyFail", (_, resource, error) => {
-    state.destroying.delete(resource);
-    recordDestroyFailure(
-      left(new Error("fp-ts-pool: destroy timed out", { cause: error })),
-    );
-  });
-
-  const state: State<R, E> = {
-    tarn,
-    max: options.max,
-    // tarn's default, which it keeps to itself
-    destroyTimeoutMillis: options.destroyTimeoutMillis ?? 5000,
-    closed: false,
-    destroying: new Map(),
-    lastCreateFailure: undefined,
-    destroyFailure: undefined,
-    recordDestroyFailure,
-  };
-
-  return state;
-}
-
-function validator<R, E>(
-  validate: (resource: R) => TE.TaskEither<E, boolean>,
-): (resource: Box<R>) => boolean {
-  const check = (resource: Box<R>): Promise<boolean> =>
-    attempt(() => validate(resource.value)).then((outcome) => {
-      if (outcome._tag === "Right") {
-        return outcome.right;
-      }
-
-      // tarn logs it, counts the resource as invalid and destroys it
-      throw new Carrier(outcome);
+    await new Promise<void>((resolve) => {
+      state.drained = resolve;
+      settle(state);
     });
 
-  // tarn types validate as synchronous, but it awaits what validate returns
-  // (Promise.resolve(this.validate(resource))), so a promise works
-  return check as unknown as (resource: Box<R>) => boolean;
+    return rethrow<E | PoolError, undefined>(
+      state.failure ?? E.right(undefined),
+    );
+  };
 }
-
-// lib builds without DOM or Node types; every host tarn runs on has these
-declare function setTimeout(callback: () => void, ms: number): unknown;
-declare function clearTimeout(timer: unknown): void;
 
 /**
- * Waits for the destroys still running once tarn has closed, at most
- * `destroyTimeoutMillis`, as tarn does for its own. tarn destroys a resource
- * whose create outlived `createTimeoutMillis` when it arrives, and doesn't
- * wait for that.
- */
-function settleDestroys<R, E>(state: State<R, E>): Promise<void> {
-  if (state.destroying.size === 0) {
-    return Promise.resolve();
-  }
-
-  let timer: unknown;
-  const deadline = new Promise<"late">((resolve) => {
-    timer = setTimeout(() => {
-      resolve("late");
-    }, state.destroyTimeoutMillis);
-  });
-
-  const wait = (): Promise<void> =>
-    Promise.race([Promise.all(state.destroying.values()), deadline]).then(
-      (settled) => {
-        if (settled === "late") {
-          state.destroying.forEach(() => {
-            state.recordDestroyFailure(
-              left(new Error("fp-ts-pool: destroy timed out")),
-            );
-          });
-          state.destroying.clear();
-        }
-        // a resource can arrive, and start being destroyed, meanwhile
-        return state.destroying.size === 0 ? undefined : wait();
-      },
-    );
-
-  return wait().finally(() => {
-    clearTimeout(timer);
-  });
-}
-
-const close =
-  <R, E>(state: State<R, E>): TE.TaskEither<E | Error, void> =>
-  () => {
-    state.closed = true;
-
-    return state.tarn
-      .destroy()
-      .then(() => settleDestroys(state))
-      .then(() => {
-        const failure = state.destroyFailure;
-
-        if (failure === undefined) {
-          return E.right(undefined);
-        }
-
-        if (failure._tag === "Left") {
-          return failure;
-        }
-
-        // a defect stays a rejection, as in fp-ts-bracket
-        throw failure.defect;
-      });
-  };
-
-const acquireBox =
-  <R, E>(state: State<R, E>): TE.TaskEither<E | Error, Box<R>> =>
-  () => {
-    if (state.closed) {
-      return Promise.resolve(
-        E.left(new Error("fp-ts-pool: acquire after the pool closed")),
-      );
-    }
-
-    const started = Date.now();
-
-    return state.tarn.acquire().promise.then(
-      (resource) => E.right(resource),
-      (error: unknown) => acquireFailed(state, error, started),
-    );
-  };
-
-function acquireFailed<R, E>(
-  state: State<R, E>,
-  error: unknown,
-  started: number,
-): E.Either<E | Error, never> {
-  if (error instanceof Carrier) {
-    const failure = (error as Carrier<E>).failure;
-
-    if (failure._tag === "Left") {
-      return failure;
-    }
-
-    // a defect stays a rejection, as in fp-ts-bracket
-    throw failure.defect;
-  }
-
-  if (error instanceof TimeoutError) {
-    const failure = state.lastCreateFailure;
-    const inUse = state.tarn.numUsed();
-
-    return E.left(
-      new Error(
-        `fp-ts-pool: no resource after ${Date.now() - started} ms, with ${inUse} of ${state.max} in use`,
-        { cause: failure === undefined ? error : reason(failure) },
-      ),
-    );
-  }
-
-  if (error instanceof Error && error.message === "aborted") {
-    return E.left(
-      new Error("fp-ts-pool: the pool closed while an acquire waited", {
-        cause: error,
-      }),
-    );
-  }
-
-  return E.left(E.toError(error));
-}
-
-const releaseBox =
-  <R, E>(state: State<R, E>) =>
-  (resource: Box<R>): TE.TaskEither<E | Error, void> =>
-  () => {
-    // a box is in use until it comes back, so tarn always finds it. Not
-    // TE.fromIO, which waits a microtask first, on every release
-    state.tarn.release(resource);
-    return released;
-  };
-
-const released: Promise<E.Either<never, void>> = Promise.resolve(
-  E.right(undefined),
-);
-
-const acquirer = <R, E>(state: State<R, E>): Acquire<E | Error, R> => {
-  const boxed = B.Bracket(acquireBox(state), releaseBox(state));
-  // unboxes as it calls use, rather than with B.map, which adds a step to
-  // every acquire; the release still gets the box
-  const bracket: B.Bracket<E | Error, R> = (use) =>
-    boxed((resource) => use(resource.value));
-
-  return () => bracket;
-};
-
-/**
- * A pool as a Bracket. Running it creates a tarn pool, its resource is the
- * function that acquires from that pool, and releasing it destroys the pool
- * and every resource in it. It combines with other brackets, so a program
- * can open two pools, or a pool and a cache, in one `sequenceT`.
+ * A pool of `resource`s, as a Bracket. Running it opens the pool, its
+ * resource is the function that acquires from the pool, and releasing it
+ * closes the pool and releases every resource in it. It combines with other
+ * brackets, so a program can open two pools, or a pool and a cache, in one
+ * `sequenceT`.
  *
- * Errors join: `E` from `create`, `destroy` and `validate`, and `Error` from
- * the pool itself, for invalid options and timeouts.
+ * Errors join: `E` from the resource's bracket, and `PoolError` from the
+ * pool itself.
  *
  * @example
  * import { Bracket as B } from 'fp-ts-bracket'
@@ -413,27 +810,24 @@ const acquirer = <R, E>(state: State<R, E>): Acquire<E | Error, R> => {
  * const log: Array<string> = []
  * let connections = 0
  *
- * const database = pool({
- *   create: () =>
+ * const connection = B.Bracket(
+ *   TE.fromIO(() => {
+ *     const id = (connections += 1)
+ *     log.push(`connect ${id}`)
+ *     return { id, query: (sql: string) => TE.right(`${sql} on ${id}`) }
+ *   }),
+ *   (c) =>
  *     TE.fromIO(() => {
- *       connections += 1
- *       log.push(`connect ${connections}`)
- *       return { id: connections, query: (sql: string) => TE.right(`${sql} on ${connections}`) }
+ *       log.push(`disconnect ${c.id}`)
  *     }),
- *   destroy: (connection) =>
- *     TE.fromIO(() => {
- *       log.push(`disconnect ${connection.id}`)
- *     }),
- *   min: 0,
- *   max: 2,
- * })
+ * )
  *
  * const program = pipe(
- *   database,
+ *   pool(connection, { max: 2, timeout: { acquire: 5_000 } }),
  *   B.use((acquire) =>
  *     pipe(
  *       acquire(),
- *       B.use((connection) => connection.query('select 1')),
+ *       B.use((c) => c.query('select 1')),
  *     ),
  *   ),
  * )
@@ -446,20 +840,24 @@ const acquirer = <R, E>(state: State<R, E>): Acquire<E | Error, R> => {
  * @category constructors
  * @since 1.0.0
  */
-export const pool = <R, E = Error>(
-  options: WithPoolOptions<R, E>,
-): B.Bracket<E | Error, Acquire<E | Error, R>> =>
+export const pool = <E, R>(
+  resource: B.Bracket<E, R>,
+  options: PoolOptions,
+): B.Bracket<E | PoolError, Acquire<E | PoolError, R>> =>
   pipe(
-    B.Bracket<E | Error, State<R, E>>(open(options), close),
-    B.map(acquirer),
+    B.Bracket<E | PoolError, State<E, R>>(open(resource, options), close),
+    B.map(lender),
   );
 
 /**
- * Runs `fn` with a pool: creates the pool, hands `fn` the function that
- * acquires from it, and destroys the pool and every resource in it once the
- * TaskEither `fn` returns settles. The same as `pipe(pool(options), B.use(fn))`.
+ * Runs `fn` with a pool: opens the pool, hands `fn` the function that
+ * acquires from it, and closes the pool, releasing every resource in it,
+ * once the TaskEither `fn` returns settles. The same as
+ * `pipe(pool(resource, options), B.use(fn))`.
  *
- * `fn` may fail with its own error type, which joins the pool's.
+ * `fn` may fail with its own error type, which joins the pool's. With only
+ * the result type given, as in `withDb<number>(fn)`, `fn` may fail with the
+ * pool's errors.
  *
  * @example
  * import { Bracket as B } from 'fp-ts-bracket'
@@ -471,12 +869,10 @@ export const pool = <R, E = Error>(
  *
  * let created = 0
  *
- * const withNumbers = withPool({
- *   create: () => TE.fromIO(() => (created += 1)),
- *   destroy: () => TE.right(undefined),
- *   min: 0,
- *   max: 2,
- * })
+ * const withNumbers = withPool(
+ *   B.Bracket(TE.fromIO(() => (created += 1)), () => TE.right(undefined)),
+ *   { max: 2 },
+ * )
  *
  * // five jobs share at most two resources
  * const program = withNumbers((acquire) =>
@@ -499,16 +895,17 @@ export const pool = <R, E = Error>(
  * @category utils
  * @since 0.1.0
  */
-export function withPool<R, E = Error>(
-  options: WithPoolOptions<R, E>,
-): <T, E2 = Error>(
-  fn: (acquire: Acquire<E | Error, R>) => TE.TaskEither<E2, T>,
-) => TE.TaskEither<E | Error | E2, T> {
-  const bracket = pool(options);
+export function withPool<E, R>(
+  resource: B.Bracket<E, R>,
+  options: PoolOptions,
+): <T, E2 = E | PoolError>(
+  fn: (acquire: Acquire<E | PoolError, R>) => TE.TaskEither<E2, T>,
+) => TE.TaskEither<E | PoolError | E2, T> {
+  const bracket = pool(resource, options);
 
-  return <T, E2 = Error>(
-    fn: (acquire: Acquire<E | Error, R>) => TE.TaskEither<E2, T>,
-  ): TE.TaskEither<E | Error | E2, T> => pipe(bracket, B.use(fn));
+  return <T, E2 = E | PoolError>(
+    fn: (acquire: Acquire<E | PoolError, R>) => TE.TaskEither<E2, T>,
+  ): TE.TaskEither<E | PoolError | E2, T> => pipe(bracket, B.use(fn));
 }
 
 /**
@@ -517,4 +914,4 @@ export function withPool<R, E = Error>(
  * @category model
  * @since 0.1.1
  */
-export type WithPool<R, E = Error> = ReturnType<typeof withPool<R, E>>;
+export type WithPool<E, R> = ReturnType<typeof withPool<E, R>>;
