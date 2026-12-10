@@ -1,6 +1,6 @@
 {
   "name": "fp-ts-pool",
-  "version": "0.1.2",
+  "version": "1.0.0",
   "description": "Generic Resource Pool for fp-ts",
   "type": "commonjs",
   "main": "build/cjs/index.js",
