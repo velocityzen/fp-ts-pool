@@ -42,6 +42,7 @@
     "release": "npm run test && npm run lint && npm run build && release-it",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
+    "test:props": "vitest run --project properties",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
   },

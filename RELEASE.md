@@ -57,6 +57,10 @@ lists every change, how to spot affected code and what to write instead.
   type-checks and runs every example.
 - Every line and branch of the library is tested, including throws,
   rejections, timeouts, validation, contention and concurrent runs.
+- Property tests with [Hegel](https://github.com/hegeldev/hegel) run
+  random workloads on a fake clock: at most `max` resources in use, each
+  handed to one job at a time and destroyed exactly once, and every failure
+  reported. A nightly job searches deeper.
 
 **Full changelog:**
 https://github.com/velocityzen/fp-ts-pool/compare/0.1.2...1.0.0
