@@ -14,8 +14,6 @@ export interface Box<R> {
 
 export const box = <R>(value: R): Box<R> => ({ value });
 
-export const unbox = <R>(box: Box<R>): R => box.value;
-
 /** A function threw, or its promise rejected, with `defect`. */
 export interface Defect {
   readonly _tag: "Defect";

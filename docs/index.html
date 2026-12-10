@@ -179,6 +179,22 @@ TaskEither rejects with the original error, as in fp-ts-bracket.</p></li>
 <tr><td><code>log</code></td><td></td><td><code>(message: string) =&gt; void</code>, for tarn&#39;s warnings and failed destroys</td></tr>
 </tbody>
 </table></div>
+<h1 id="performance">Performance</h1>
+<p>The pool adds about 0.2 µs and 1 KB to each acquire, over the cost of
+fp-ts-bracket and of tarn itself, which is about 2 µs and 7 KB (Node 26,
+Apple M4 Max). In all, an acquire through the pool takes 10–20% longer than
+the same acquire made with tarn by hand.</p>
+<pre class="code" data-language="sh"><code>npm run bench            # throughput against tarn by hand
+npm run bench:scaling    # time per job as the pool grows</code></pre>
+<p>Two limits are tarn&#39;s, and apply with or without the adapter:</p>
+<ul>
+<li><strong>More than about 16,000 acquires waiting at once</strong> make each one cost
+tens of microseconds rather than one, because tarn takes waiting acquires
+off the front of an array with <code>shift</code>, which V8 can&#39;t do in constant
+time once an array is that long.</li>
+<li><strong>A <code>max</code> in the thousands</strong> makes each release and each create cost more,
+because tarn finds a resource by scanning the list of those in use.</li>
+</ul>
 <h1 id="documentation">Documentation</h1>
 <p><strong>Disclaimer</strong>. Teaching functional programming is out of scope of this project, so the documentation assumes you already know what FP is.</p>
 <ul>

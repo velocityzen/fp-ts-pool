@@ -25,7 +25,6 @@ import {
   type Failure,
   left,
   reason,
-  unbox,
 } from "./internal.js";
 
 // tarn's index doesn't export PoolOptions, so take it from the constructor
@@ -330,16 +329,23 @@ function acquireFailed<R, E>(
 const releaseBox =
   <R, E>(state: State<R, E>) =>
   (resource: Box<R>): TE.TaskEither<E | Error, void> =>
-    TE.fromIO(() => {
-      // a box is in use until it comes back, so tarn always finds it
-      state.tarn.release(resource);
-    });
+  () => {
+    // a box is in use until it comes back, so tarn always finds it. Not
+    // TE.fromIO, which waits a microtask first, on every release
+    state.tarn.release(resource);
+    return released;
+  };
+
+const released: Promise<E.Either<never, void>> = Promise.resolve(
+  E.right(undefined),
+);
 
 const acquirer = <R, E>(state: State<R, E>): Acquire<E | Error, R> => {
-  const bracket = pipe(
-    B.Bracket(acquireBox(state), releaseBox(state)),
-    B.map(unbox),
-  );
+  const boxed = B.Bracket(acquireBox(state), releaseBox(state));
+  // unboxes as it calls use, rather than with B.map, which adds a step to
+  // every acquire; the release still gets the box
+  const bracket: B.Bracket<E | Error, R> = (use) =>
+    boxed((resource) => use(resource.value));
 
   return () => bracket;
 };

@@ -187,6 +187,27 @@ const program = pipe(
 | `propagateCreateError`      | **`true`** | fail the waiting acquire at once when `create` fails; tarn's default is `false` |
 | `log`                       |            | `(message: string) => void`, for tarn's warnings and failed destroys            |
 
+# Performance
+
+The pool adds about 0.2 µs and 1 KB to each acquire, over the cost of
+fp-ts-bracket and of tarn itself, which is about 2 µs and 7 KB (Node 26,
+Apple M4 Max). In all, an acquire through the pool takes 10–20% longer than
+the same acquire made with tarn by hand.
+
+```sh
+npm run bench            # throughput against tarn by hand
+npm run bench:scaling    # time per job as the pool grows
+```
+
+Two limits are tarn's, and apply with or without the adapter:
+
+- **More than about 16,000 acquires waiting at once** make each one cost
+  tens of microseconds rather than one, because tarn takes waiting acquires
+  off the front of an array with `shift`, which V8 can't do in constant
+  time once an array is that long.
+- **A `max` in the thousands** makes each release and each create cost more,
+  because tarn finds a resource by scanning the list of those in use.
+
 # Documentation
 
 **Disclaimer**. Teaching functional programming is out of scope of this project, so the documentation assumes you already know what FP is.
