@@ -61,6 +61,8 @@ lists every change, how to spot affected code and what to write instead.
   random workloads on a fake clock: at most `max` resources in use, each
   handed to one job at a time and destroyed exactly once, and every failure
   reported. A nightly job searches deeper.
+- Benchmarks, `npm run bench` and `npm run bench:scaling`, measure the pool
+  against tarn by hand.
 
 **Full changelog:**
 https://github.com/velocityzen/fp-ts-pool/compare/0.1.2...1.0.0
