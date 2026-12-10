@@ -1,17 +1,17 @@
 import { Bracket as B } from "fp-ts-bracket";
-import * as A from "fp-ts/lib/Array";
-import { constVoid, pipe } from "fp-ts/lib/function";
-import * as T from "fp-ts/lib/Task";
-import * as TE from "fp-ts/lib/TaskEither";
+import * as A from "fp-ts/lib/Array.js";
+import { constVoid, pipe } from "fp-ts/lib/function.js";
+import * as T from "fp-ts/lib/Task.js";
+import * as TE from "fp-ts/lib/TaskEither.js";
 import { expect } from "vitest";
-import { withPool } from "../lib";
+import { withPool } from "../lib/index.js";
 import {
   expectTaskEitherLeft,
   expectTaskEitherRight,
   flattenErrors,
   fromSeparated,
   testTaskEither,
-} from "./helpers";
+} from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-confusing-void-expression
 const TEVoid = TE.of(constVoid());
@@ -112,7 +112,7 @@ testTaskEither("acquire three clients when running in parallel", () => {
   );
 });
 
-testTaskEither("gracefully shutdown when client throws error", () => {
+testTaskEither("shuts down gracefully when a client returns Left", () => {
   let clients = 0;
 
   function create(): TE.TaskEither<Error, () => TE.TaskEither<Error, number>> {
@@ -168,7 +168,7 @@ testTaskEither("gracefully shutdown when client throws error", () => {
   );
 });
 
-testTaskEither("gracefully shutdown when client creation throws error", () => {
+testTaskEither("shuts down gracefully when create returns Left", () => {
   let clients = 0;
 
   // The third create fails at once, while the first two settle on a timer,

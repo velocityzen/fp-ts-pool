@@ -1,7 +1,7 @@
-import * as S from "fp-ts/lib/Separated";
-import * as E from "fp-ts/Either";
-import * as T from "fp-ts/Task";
-import * as TE from "fp-ts/TaskEither";
+import * as S from "fp-ts/lib/Separated.js";
+import * as E from "fp-ts/lib/Either.js";
+import * as T from "fp-ts/lib/Task.js";
+import * as TE from "fp-ts/lib/TaskEither.js";
 import { test } from "vitest";
 
 const isEither = (a: unknown): a is E.Either<Error, unknown> =>
