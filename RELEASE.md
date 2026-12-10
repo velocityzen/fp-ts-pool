@@ -25,6 +25,10 @@ lists every change, how to spot affected code and what to write instead.
   is `PoolOptions`.
 - **fp-ts-bracket 1.0.1** is the lowest version: it releases a resource
   when the use fails with a value that throws as it's looked at.
+- **Fake timers must fake `performance`.** The pool reads deadlines with
+  `performance.now()`, which a change to the system clock can't move. Tests
+  that list what fake timers fake need `performance` in the list; Vitest's
+  and Jest's defaults already include it.
 - **tarn is no longer a dependency.** The package has none.
 
 ## Added
