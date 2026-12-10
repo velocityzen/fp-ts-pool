@@ -1,3 +1,15 @@
+/**
+ * A pool of resources for fp-ts, built on [tarn](https://github.com/vincit/tarn.js).
+ * Each resource is handed out as a Bracket, so it goes back to the pool
+ * however its `use` ends, and the pool is itself a Bracket, which destroys
+ * every resource when it's released.
+ *
+ * A pool lives for one run of its TaskEither: each run creates it and
+ * destroys it when `fn` settles. Run it once, around the program, rather
+ * than once per request.
+ *
+ * @since 0.1.0
+ */
 import { Bracket as B } from "fp-ts-bracket";
 import * as E from "fp-ts/lib/Either.js";
 import { pipe } from "fp-ts/lib/function.js";
@@ -20,14 +32,58 @@ import {
 // rather than from tarn/dist/Pool, which the declarations would then import
 type PoolOptions<R> = ConstructorParameters<typeof Pool<R>>[0];
 
-export interface WithPoolOptions<R> extends Omit<
+/**
+ * What a pool needs: how to create, destroy and check a resource, as
+ * TaskEithers, and tarn's other options, which pass through unchanged.
+ *
+ * - `min` and `max` bound how many resources the pool keeps. Resources are
+ *   created on demand, so `min` only stops idle ones from being destroyed.
+ * - `acquireTimeoutMillis` (30 s) bounds how long an acquire waits,
+ *   `createTimeoutMillis` (30 s) how long a create may take, and
+ *   `destroyTimeoutMillis` (5 s) how long a destroy may take.
+ * - `idleTimeoutMillis` (30 s) and `reapIntervalMillis` (1 s) control how
+ *   free resources above `min` are destroyed.
+ * - `log` hears tarn's warnings and every destroy that fails.
+ *
+ * @category model
+ * @since 0.1.0
+ */
+export interface WithPoolOptions<R, E = Error> extends Omit<
   PoolOptions<R>,
-  "create" | "destroy" | "validate"
+  "create" | "destroy" | "validate" | "propagateCreateError"
 > {
-  create: () => TE.TaskEither<Error, R>;
-  destroy: (client: R) => TE.TaskEither<Error, void>;
-  validate?: (client: R) => TE.TaskEither<Error, boolean>;
+  /**
+   * Creates a resource. A Left fails the acquire that waits for it, and a
+   * throw or a rejection makes it reject.
+   */
+  readonly create: () => TE.TaskEither<E, R>;
+  /**
+   * Destroys a resource. The pool destroys every resource when it closes, and
+   * idle and invalid ones before that. Every failure is recorded, and the
+   * first fails the pool's release once all the others are destroyed.
+   */
+  readonly destroy: (resource: R) => TE.TaskEither<E, void>;
+  /**
+   * Checks a free resource before it's handed out. On `false`, a Left, a
+   * throw or a rejection, the pool destroys it and tries another.
+   */
+  readonly validate?: (resource: R) => TE.TaskEither<E, boolean>;
+  /**
+   * Whether a failed create fails the acquire waiting for it at once (`true`,
+   * the default here) or is retried every `createRetryIntervalMillis` until
+   * the acquire times out (`false`, tarn's default).
+   */
+  readonly propagateCreateError?: boolean;
 }
+
+/**
+ * Takes a resource from a pool: a Bracket that acquires one when it runs and
+ * gives it back when its `use` ends, however it ends.
+ *
+ * @category model
+ * @since 1.0.0
+ */
+export type Acquire<E, R> = () => B.Bracket<E, R>;
 
 /** One run of the pool: the tarn pool and what went wrong in it. */
 interface State<R, E> {
@@ -41,18 +97,9 @@ interface State<R, E> {
 }
 
 const open = <R, E>(
-  options: Options<R, E>,
+  options: WithPoolOptions<R, E>,
 ): TE.TaskEither<Error, State<R, E>> =>
   TE.fromIOEither(IOE.tryCatch(() => createState(options), E.toError));
-
-interface Options<R, E> extends Omit<
-  PoolOptions<R>,
-  "create" | "destroy" | "validate"
-> {
-  readonly create: () => TE.TaskEither<E, R>;
-  readonly destroy: (resource: R) => TE.TaskEither<E, void>;
-  readonly validate?: (resource: R) => TE.TaskEither<E, boolean>;
-}
 
 function createState<R, E>({
   create,
@@ -61,7 +108,7 @@ function createState<R, E>({
   propagateCreateError = true,
   log,
   ...options
-}: Options<R, E>): State<R, E> {
+}: WithPoolOptions<R, E>): State<R, E> {
   const recordDestroyFailure = (failure: Failure<E | Error>) => {
     state.destroyFailure ??= failure;
 
@@ -220,9 +267,7 @@ const releaseBox =
       state.tarn.release(resource);
     });
 
-const acquirer = <R, E>(
-  state: State<R, E>,
-): (() => B.Bracket<E | Error, R>) => {
+const acquirer = <R, E>(state: State<R, E>): Acquire<E | Error, R> => {
   const bracket = pipe(
     B.Bracket(acquireBox(state), releaseBox(state)),
     B.map(unbox),
@@ -231,12 +276,127 @@ const acquirer = <R, E>(
   return () => bracket;
 };
 
-export function withPool<R>(options: WithPoolOptions<R>) {
-  const pool = pipe(B.Bracket(open(options), close), B.map(acquirer));
+/**
+ * A pool as a Bracket. Running it creates a tarn pool, its resource is the
+ * function that acquires from that pool, and releasing it destroys the pool
+ * and every resource in it. It combines with other brackets, so a program
+ * can open two pools, or a pool and a cache, in one `sequenceT`.
+ *
+ * Errors join: `E` from `create`, `destroy` and `validate`, and `Error` from
+ * the pool itself, for invalid options and timeouts.
+ *
+ * @example
+ * import { Bracket as B } from 'fp-ts-bracket'
+ * import * as E from 'fp-ts/Either'
+ * import { pipe } from 'fp-ts/function'
+ * import * as TE from 'fp-ts/TaskEither'
+ * import { pool } from 'fp-ts-pool'
+ *
+ * const log: Array<string> = []
+ * let connections = 0
+ *
+ * const database = pool({
+ *   create: () =>
+ *     TE.fromIO(() => {
+ *       connections += 1
+ *       log.push(`connect ${connections}`)
+ *       return { id: connections, query: (sql: string) => TE.right(`${sql} on ${connections}`) }
+ *     }),
+ *   destroy: (connection) =>
+ *     TE.fromIO(() => {
+ *       log.push(`disconnect ${connection.id}`)
+ *     }),
+ *   min: 0,
+ *   max: 2,
+ * })
+ *
+ * const program = pipe(
+ *   database,
+ *   B.use((acquire) =>
+ *     pipe(
+ *       acquire(),
+ *       B.use((connection) => connection.query('select 1')),
+ *     ),
+ *   ),
+ * )
+ *
+ * void program().then((result) => {
+ *   assert.deepStrictEqual(result, E.right('select 1 on 1'))
+ *   assert.deepStrictEqual(log, ['connect 1', 'disconnect 1'])
+ * })
+ *
+ * @category constructors
+ * @since 1.0.0
+ */
+export const pool = <R, E = Error>(
+  options: WithPoolOptions<R, E>,
+): B.Bracket<E | Error, Acquire<E | Error, R>> =>
+  pipe(
+    B.Bracket<E | Error, State<R, E>>(open(options), close),
+    B.map(acquirer),
+  );
 
-  return <T>(
-    fn: (acquire: () => B.Bracket<Error, R>) => TE.TaskEither<Error, T>,
-  ): TE.TaskEither<Error, T> => pipe(pool, B.use(fn));
+/**
+ * Runs `fn` with a pool: creates the pool, hands `fn` the function that
+ * acquires from it, and destroys the pool and every resource in it once the
+ * TaskEither `fn` returns settles. The same as `pipe(pool(options), B.use(fn))`.
+ *
+ * `fn` may fail with its own error type, which joins the pool's.
+ *
+ * @example
+ * import { Bracket as B } from 'fp-ts-bracket'
+ * import * as A from 'fp-ts/Array'
+ * import * as E from 'fp-ts/Either'
+ * import { pipe } from 'fp-ts/function'
+ * import * as TE from 'fp-ts/TaskEither'
+ * import { withPool } from 'fp-ts-pool'
+ *
+ * let created = 0
+ *
+ * const withNumbers = withPool({
+ *   create: () => TE.fromIO(() => (created += 1)),
+ *   destroy: () => TE.right(undefined),
+ *   min: 0,
+ *   max: 2,
+ * })
+ *
+ * // five jobs share at most two resources
+ * const program = withNumbers((acquire) =>
+ *   pipe(
+ *     [1, 2, 3, 4, 5],
+ *     A.traverse(TE.ApplicativePar)((job) =>
+ *       pipe(
+ *         acquire(),
+ *         B.use((n) => TE.right(job * 10 + n)),
+ *       ),
+ *     ),
+ *   ),
+ * )
+ *
+ * void program().then((result) => {
+ *   assert.strictEqual(E.isRight(result), true)
+ *   assert.strictEqual(created <= 2, true)
+ * })
+ *
+ * @category utils
+ * @since 0.1.0
+ */
+export function withPool<R, E = Error>(
+  options: WithPoolOptions<R, E>,
+): <T, E2 = Error>(
+  fn: (acquire: Acquire<E | Error, R>) => TE.TaskEither<E2, T>,
+) => TE.TaskEither<E | Error | E2, T> {
+  const bracket = pool(options);
+
+  return <T, E2 = Error>(
+    fn: (acquire: Acquire<E | Error, R>) => TE.TaskEither<E2, T>,
+  ): TE.TaskEither<E | Error | E2, T> => pipe(bracket, B.use(fn));
 }
 
-export type WithPool<R> = ReturnType<typeof withPool<R>>;
+/**
+ * The function `withPool` returns.
+ *
+ * @category model
+ * @since 0.1.1
+ */
+export type WithPool<R, E = Error> = ReturnType<typeof withPool<R, E>>;
