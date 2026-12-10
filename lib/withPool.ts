@@ -1,10 +1,13 @@
 import { Bracket as B } from "fp-ts-bracket";
-import * as E from "fp-ts/lib/Either";
-import { pipe } from "fp-ts/lib/function";
-import * as TE from "fp-ts/lib/TaskEither";
+import * as E from "fp-ts/lib/Either.js";
+import { pipe } from "fp-ts/lib/function.js";
+import * as TE from "fp-ts/lib/TaskEither.js";
 import { Pool } from "tarn";
-import { PoolOptions } from "tarn/dist/Pool";
-import { toPromise } from "./TaskEither";
+import { toPromise } from "./TaskEither.js";
+
+// tarn's index doesn't export PoolOptions, so take it from the constructor
+// rather than from tarn/dist/Pool, which the declarations would then import
+type PoolOptions<R> = ConstructorParameters<typeof Pool<R>>[0];
 
 export interface WithPoolOptions<R> extends Omit<
   PoolOptions<R>,

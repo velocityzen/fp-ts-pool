@@ -2,14 +2,36 @@
   "name": "fp-ts-pool",
   "version": "0.1.2",
   "description": "Generic Resource Pool for fp-ts",
+  "type": "commonjs",
   "main": "build/cjs/index.js",
+  "module": "build/esm/index.js",
   "types": "build/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./build/esm/index.d.ts",
+        "default": "./build/esm/index.js"
+      },
+      "require": {
+        "types": "./build/cjs/index.d.ts",
+        "default": "./build/cjs/index.js"
+      }
+    },
+    "./build/*.js": "./build/*.js",
+    "./build/*": "./build/*.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "build"
+  ],
+  "sideEffects": false,
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "build": "rimraf build && run-p build:*",
     "postbuild": "node -e \"const fs = require('fs'); fs.writeFileSync('build/cjs/package.json', JSON.stringify({ type: 'commonjs' })); fs.writeFileSync('build/esm/package.json', JSON.stringify({ type: 'module' }))\"",
+    "check:package": "publint --strict && attw --pack . --profile node16 && node scripts/check-package.mjs",
     "build:cjs": "tsc --outDir build/cjs --target esnext --module commonjs --declaration",
     "build:esm": "tsc --outDir build/esm --target esnext --module esnext --declaration",
     "compile": "tsc -p tsconfig.eslint.json",
