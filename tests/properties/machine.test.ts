@@ -14,13 +14,15 @@ import {
   weighted,
 } from "./support.js";
 import {
-  drawSetup,
+  drawChaos,
+  drawPool,
   fakeClock,
   flush,
   nextTimer,
   outcomes,
   type Pending,
-  type Setup,
+  type PoolSetup,
+  poolOptions,
   World,
 } from "./world.js";
 
@@ -30,13 +32,15 @@ import {
 // event happens the world checks it against the pool's rules, and after
 // every step it checks the whole of it: see world.ts.
 //
-// Runs of one pool's TaskEither can run at once. Each keeps its own
-// resources and its own max: the world tells them apart with
+// Runs can run side by side: runs of one pool's TaskEither, or pools of
+// their own, each with its own options and kind of resource. Each keeps its
+// own resources, max and timeouts: the world tells them apart with
 // AsyncLocalStorage.
 
 interface State {
   readonly world: World;
-  readonly task: TE.TaskEither<unknown, unknown>;
+  /** starts another run: of the one pool, or of a pool of its own */
+  readonly another: (tc: TestCase) => void;
   readonly maxRuns: number;
 }
 
@@ -68,10 +72,7 @@ async function startJob(
       : gs.sampledFrom(["at once", "in turn"] as const),
     "how",
   );
-  const throws = tc.draw(
-    weighted(world.setup.chaos, false, [true]),
-    "use throws",
-  )
+  const throws = tc.draw(weighted(world.chaos, false, [true]), "use throws")
     ? tc.draw(shapes, "with")
     : null;
   world.startJob(run, takes, together, throws);
@@ -87,9 +88,7 @@ async function settle(
 ): Promise<void> {
   world.pending.splice(world.pending.indexOf(call), 1);
   const outcome =
-    how === "succeeds"
-      ? "right"
-      : tc.draw(outcomes(world.setup.chaos), call.label);
+    how === "succeeds" ? "right" : tc.draw(outcomes(world.chaos), call.label);
   const shape = outcome === "right" ? "error" : tc.draw(shapes, "with");
   call.settle(outcome, shape);
   await flush(world);
@@ -97,9 +96,9 @@ async function settle(
 
 const machine: hegel.stateful.StateMachine<State> = {
   rules: {
-    startRun: async (tc, { world, task, maxRuns }) => {
+    startRun: async (tc, { world, another, maxRuns }) => {
       tc.assume(world.runs.length < maxRuns);
-      world.startRun(task);
+      another(tc);
       await flush(world);
     },
 
@@ -181,7 +180,7 @@ const machine: hegel.stateful.StateMachine<State> = {
       );
       tc.assume(open.length > 0);
       const run = pick(tc, open, "run");
-      const outcome = tc.draw(outcomes(world.setup.chaos), "fn");
+      const outcome = tc.draw(outcomes(world.chaos), "fn");
       const shape = outcome === "right" ? "error" : tc.draw(shapes, "with");
       world.close(run, outcome, shape);
       await flush(world);
@@ -198,31 +197,62 @@ const machine: hegel.stateful.StateMachine<State> = {
   },
 };
 
-/** Records what kind of setup this is, for the run's statistics. */
-function tally(tc: TestCase, setup: Setup): void {
-  tc.event(`chaos ${String(setup.chaos)}`);
-  tc.event(`resources: ${setup.kind}`);
-  tc.eventValue("max", setup.max);
-  const { timeout } = setup;
-  if (timeout?.acquire !== undefined) {
-    tc.event("an acquire timeout");
+/** Records what kind of pools ran, for the statistics. */
+function tally(tc: TestCase, world: World): void {
+  tc.event(`chaos ${String(world.chaos)}`);
+  const setups = new Set(world.runs.map((run) => run.setup));
+  for (const setup of setups) {
+    tc.event(`resources: ${setup.kind}`);
+    tc.eventValue("max", setup.max);
+    const { timeout } = setup;
+    if (timeout?.acquire !== undefined) {
+      tc.event("an acquire timeout");
+    }
+    if (timeout?.use !== undefined && timeout.use !== Infinity) {
+      tc.event("a use timeout");
+    }
+    if (timeout?.release !== undefined) {
+      tc.event("a release timeout");
+    }
   }
-  if (timeout?.use !== undefined && timeout.use !== Infinity) {
-    tc.event("a use timeout");
+  const differ = (key: (setup: PoolSetup) => unknown): boolean =>
+    new Set([...setups].map(key)).size > 1;
+  if (differ((setup) => setup.max)) {
+    tc.event("pools with different max");
   }
-  if (timeout?.release !== undefined) {
-    tc.event("a release timeout");
+  if (differ((setup) => JSON.stringify(setup.timeout ?? null))) {
+    tc.event("pools with different timeouts");
+  }
+  if (differ((setup) => setup.kind)) {
+    tc.event("pools with different resources");
   }
 }
 
 async function runMachine(
   tc: TestCase,
-  runs: { readonly first: number; readonly most: number },
+  runs: {
+    readonly first: number;
+    readonly most: number;
+    /** one pool for every run, or a pool of its own for each */
+    readonly pools: "one" | "each its own";
+  },
 ): Promise<void> {
-  const setup = drawSetup(tc);
-  tally(tc, setup);
-  const world = new World(setup);
-  const task = pipe(pool(world.resource, world.options()), B.use(world.fn));
+  const world = new World(drawChaos(tc));
+  const poolOf = (setup: PoolSetup): TE.TaskEither<unknown, unknown> =>
+    pipe(pool(world.resource, poolOptions(setup)), B.use(world.fn));
+  let another: State["another"];
+  if (runs.pools === "one") {
+    const setup = drawPool(tc);
+    const task = poolOf(setup);
+    another = () => {
+      world.startRun(setup, task);
+    };
+  } else {
+    another = (tc) => {
+      const setup = drawPool(tc);
+      world.startRun(setup, poolOf(setup));
+    };
+  }
   const unhandled = catchUnhandled();
   const restore = fakeClock();
 
@@ -230,12 +260,12 @@ async function runMachine(
   let caught: Array<unknown>;
   try {
     for (let i = 0; i < runs.first; i++) {
-      world.startRun(task);
+      another(tc);
     }
     await flush(world);
     await hegel.stateful.runAsync(tc, machine, {
       world,
-      task,
+      another,
       maxRuns: runs.most,
     });
     outcome = await world.finish();
@@ -245,6 +275,7 @@ async function runMachine(
     caught = unhandled.stop();
   }
 
+  tally(tc, world);
   tc.eventValue("runs", world.runs.length);
   tc.eventValue("jobs", world.jobs.length);
   for (const what of world.seen.keys()) {
@@ -266,8 +297,17 @@ async function runMachine(
 
 group("the pool as a state machine", () => {
   test("one run lends each resource to one job at a time, in the order they asked, and accounts for every one", () =>
-    hegel.testAsync((tc) => runMachine(tc, { first: 1, most: 1 })));
+    hegel.testAsync((tc) =>
+      runMachine(tc, { first: 1, most: 1, pools: "one" }),
+    ));
 
   test("concurrent runs of one pool keep to their own resources and their own max", () =>
-    hegel.testAsync((tc) => runMachine(tc, { first: 2, most: 4 })));
+    hegel.testAsync((tc) =>
+      runMachine(tc, { first: 2, most: 4, pools: "one" }),
+    ));
+
+  test("pools side by side, each with its own options and resources, keep to their own", () =>
+    hegel.testAsync((tc) =>
+      runMachine(tc, { first: 2, most: 4, pools: "each its own" }),
+    ));
 });

@@ -54,14 +54,16 @@ lists every change, how to spot affected code and what to write instead.
 - Every line and branch of the library is tested, with a fake clock for the
   timeouts.
 - A [Hegel](https://github.com/hegeldev/hegel) state machine drives one run
-  of a pool, and several runs of one pool at once, through every order of
+  of a pool, several runs of one pool at once, and several pools side by
+  side, each with its own options and resources, through every order of
   acquires, releases, uses, failures, timeouts and closing, on a fake clock.
   After every step it checks the pool's rules: each resource lent to one
   task of its own run at a time, a returning one to the acquire that has
   waited longest and a free one last back first out, at most `max` counted,
-  every timeout exactly on time, no timer left once the pool closes, every
-  failure reaching the task it should, and every resource released exactly
-  once. The nightly job runs 2,000 cases of each, or `PROPERTY_TEST_CASES`.
+  every timeout exactly on time, each run keeping to its own pool's max and
+  timeouts, no timer left once the pool closes, every failure reaching the
+  task it should, and every resource released exactly once. The nightly job
+  runs 2,000 cases of each, or `PROPERTY_TEST_CASES`.
 - Seeded bugs, from a lost resource to a timer left behind, check that the
   tests catch what they should: each fails the unit tests, the state
   machine or both.

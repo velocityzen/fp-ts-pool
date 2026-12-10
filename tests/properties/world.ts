@@ -48,7 +48,9 @@ import {
  * - closing fails the acquires waiting, releases every resource as it comes
  *   back, waits for every release up to `timeout.release`, and ends with
  *   fn's defect, or the first release that failed, or fn's result;
- * - no timer is left once the pool has closed.
+ * - no timer is left once the pool has closed;
+ * - runs side by side, of one pool or of pools of their own, each keep to
+ *   their own resources, max and timeouts.
  */
 
 // ---------------------------------------------------------------------------
@@ -117,8 +119,8 @@ export async function flush(world: World): Promise<void> {
 // ---------------------------------------------------------------------------
 // setups
 
-export interface Setup {
-  readonly chaos: Chaos;
+/** One pool: its options, and the resources its bracket makes. */
+export interface PoolSetup {
   readonly max: number;
   /** the timeouts given to the pool; undefined for none at all */
   readonly timeout:
@@ -134,11 +136,12 @@ export interface Setup {
 
 const timeouts = gs.optional(gs.oneOf(span(1), gs.just(Infinity)));
 
-export function drawSetup(tc: TestCase): Setup {
-  const chaos = tc.draw(
-    gs.integers({ minValue: 0, maxValue: 3 }),
-    "chaos",
-  ) as Chaos;
+/** How often the machine fails the calls it settles, for every run. */
+export function drawChaos(tc: TestCase): Chaos {
+  return tc.draw(gs.integers({ minValue: 0, maxValue: 3 }), "chaos") as Chaos;
+}
+
+export function drawPool(tc: TestCase): PoolSetup {
   const max = tc.draw(gs.integers({ minValue: 1, maxValue: 4 }), "max");
   const timeout = tc.draw(gs.booleans(), "timeouts")
     ? {
@@ -152,7 +155,29 @@ export function drawSetup(tc: TestCase): Setup {
     gs.sampledFrom<Falsy>(["undefined", "null", "false", "NaN"]),
     "falsy",
   );
-  return { chaos, max, timeout, kind, first };
+  return { max, timeout, kind, first };
+}
+
+export function poolOptions(setup: PoolSetup): PoolOptions {
+  const { max, timeout } = setup;
+  return timeout === undefined ? { max } : { max, timeout };
+}
+
+/** A pool's max and timeouts, with the defaults filled in. */
+interface Limits {
+  readonly max: number;
+  readonly acquire: number;
+  readonly use: number;
+  readonly release: number;
+}
+
+function limitsOf({ max, timeout }: PoolSetup): Limits {
+  return {
+    max,
+    acquire: timeout?.acquire ?? 30_000,
+    use: timeout?.use ?? Infinity,
+    release: timeout?.release ?? 5_000,
+  };
 }
 
 /** how a call the machine settles ends, weighted by chaos */
@@ -244,6 +269,9 @@ interface Job {
 interface Run {
   readonly id: number;
   readonly token: symbol;
+  /** its pool's options and resources: its own, or shared with other runs */
+  readonly setup: PoolSetup;
+  readonly limits: Limits;
   acquire: Acquire<unknown, unknown> | undefined;
   readonly finish: PromiseWithResolvers<Ended>;
   /** fn has returned, so the pool closes */
@@ -293,20 +321,7 @@ export class World {
   /** counts the machine's steps: `check` ends each */
   private step = 0;
 
-  readonly acquireTimeout: number;
-  readonly useTimeout: number;
-  readonly releaseTimeout: number;
-
-  constructor(readonly setup: Setup) {
-    this.acquireTimeout = setup.timeout?.acquire ?? 30_000;
-    this.useTimeout = setup.timeout?.use ?? Infinity;
-    this.releaseTimeout = setup.timeout?.release ?? 5_000;
-  }
-
-  options(): PoolOptions {
-    const { max, timeout } = this.setup;
-    return timeout === undefined ? { max } : { max, timeout };
-  }
+  constructor(readonly chaos: Chaos) {}
 
   private fail(problem: string): void {
     this.violations.push(problem);
@@ -362,7 +377,10 @@ export class World {
   // -------------------------------------------------------------------------
   // the resource
 
-  /** The resource's bracket, shared by every run. */
+  /**
+   * The resource's bracket, for every pool: it makes the resources of the
+   * calling run's kind, and waits as long as that run's pool.
+   */
   readonly resource: B.Bracket<unknown, unknown> = B.Bracket(
     () => this.create(),
     (value) => () => this.release(value),
@@ -375,7 +393,7 @@ export class World {
     const create: Create = {
       id,
       startedAt: this.now,
-      deadline: this.now + this.acquireTimeout,
+      deadline: this.now + run.limits.acquire,
       settledAt: undefined,
     };
     run.creates.push(create);
@@ -391,7 +409,7 @@ export class World {
         const orphan = this.now >= create.deadline;
 
         if (outcome === "right") {
-          const value = resource(this.setup.kind, this.setup.first, id);
+          const value = resource(run.setup.kind, run.setup.first, id);
           const arrived: Resource = {
             id,
             value,
@@ -525,10 +543,13 @@ export class World {
     };
   };
 
-  startRun(task: TE.TaskEither<unknown, unknown>): void {
+  /** Runs `task`, a pool set up as `setup` says, used by `fn`. */
+  startRun(setup: PoolSetup, task: TE.TaskEither<unknown, unknown>): void {
     const run: Run = {
       id: this.runs.length,
       token: Symbol(`run ${String(this.runs.length)}`),
+      setup,
+      limits: limitsOf(setup),
       acquire: undefined,
       finish: Promise.withResolvers<Ended>(),
       closing: false,
@@ -599,7 +620,7 @@ export class World {
       if (
         settled.tag !== "left" ||
         poolTag(settled.value) !== "ReleaseTimeout" ||
-        field(settled.value, "timeout") !== this.releaseTimeout
+        field(settled.value, "timeout") !== run.limits.release
       ) {
         this.fail(
           `${name} ended with ${show(settled)}, but a release timed out first`,
@@ -633,7 +654,7 @@ export class World {
       if (!r.counted) {
         continue;
       }
-      const timesOutAt = r.startedAt + this.releaseTimeout;
+      const timesOutAt = r.startedAt + run.limits.release;
       if (r.ended === undefined || r.ended.at >= timesOutAt) {
         if (timesOutAt !== Infinity) {
           failures.push({
@@ -1015,10 +1036,11 @@ export class World {
       return `ended with ${show(result)} while its use ran`;
     }
     const took = this.now - loan.gotAt;
-    if (took !== this.useTimeout) {
-      return `failed with UseTimeout after ${String(took)} ms, not timeout.use ${String(this.useTimeout)}`;
+    const timeout = loan.run.limits.use;
+    if (took !== timeout) {
+      return `failed with UseTimeout after ${String(took)} ms, not timeout.use ${String(timeout)}`;
     }
-    if (field(result.value, "timeout") !== this.useTimeout) {
+    if (field(result.value, "timeout") !== timeout) {
       return `failed with UseTimeout of ${String(field(result.value, "timeout"))} ms`;
     }
     loan.abandoned = true;
@@ -1068,15 +1090,16 @@ export class World {
     if (tag === "AcquireTimeout") {
       const waited = this.now - loan.askedAt;
       const inUse = this.lent(run);
-      if (waited !== this.acquireTimeout) {
-        return `${said} after ${String(waited)} ms, not timeout.acquire ${String(this.acquireTimeout)}`;
+      const { acquire, max } = run.limits;
+      if (waited !== acquire) {
+        return `${said} after ${String(waited)} ms, not timeout.acquire ${String(acquire)}`;
       }
       if (
-        field(result.value, "timeout") !== this.acquireTimeout ||
-        field(result.value, "max") !== this.setup.max ||
+        field(result.value, "timeout") !== acquire ||
+        field(result.value, "max") !== max ||
         field(result.value, "inUse") !== inUse
       ) {
-        return `${said} (${JSON.stringify(result.value)}), with ${String(inUse)} of ${String(this.setup.max)} in use`;
+        return `${said} (${JSON.stringify(result.value)}), with ${String(inUse)} of ${String(max)} in use`;
       }
       this.note("an acquire timed out");
       return undefined;
@@ -1104,7 +1127,7 @@ export class World {
       (l) =>
         l.state === "waiting" &&
         l.promised === undefined &&
-        this.now - l.askedAt < this.acquireTimeout,
+        this.now - l.askedAt < run.limits.acquire,
     );
   }
 
@@ -1137,7 +1160,7 @@ export class World {
       (r) =>
         r.counted &&
         r.ended === undefined &&
-        this.now < r.startedAt + this.releaseTimeout,
+        this.now < r.startedAt + run.limits.release,
     ).length;
     return this.acquiring(run) + resources + releasing;
   }
@@ -1168,13 +1191,14 @@ export class World {
 
   private checkRun(run: Run): void {
     const name = `run ${String(run.id)}`;
+    const { max } = run.limits;
     const counted = this.counted(run);
-    if (counted > this.setup.max) {
+    if (counted > max) {
       this.fail(
-        `${name} counts ${String(counted)} resources, more than max ${String(this.setup.max)}`,
+        `${name} counts ${String(counted)} resources, more than max ${String(max)}`,
       );
     }
-    if (counted === this.setup.max) {
+    if (counted === max) {
       this.note("a run reached max");
     }
 
@@ -1183,7 +1207,7 @@ export class World {
         this.fail(
           `${this.label(loan)} was handed resource ${String(loan.promised.id)}, but never got it`,
         );
-      } else if (this.now - loan.askedAt >= this.acquireTimeout) {
+      } else if (this.now - loan.askedAt >= run.limits.acquire) {
         this.fail(
           `${this.label(loan)} still waits ${String(this.now - loan.askedAt)} ms after it asked`,
         );
@@ -1193,7 +1217,7 @@ export class World {
       if (
         loan.state === "held" &&
         loan.use === "running" &&
-        this.now - loan.gotAt >= this.useTimeout
+        this.now - loan.gotAt >= run.limits.use
       ) {
         this.fail(
           `${this.label(loan)}'s use ran ${String(this.now - loan.gotAt)} ms, and it didn't time out`,
@@ -1230,9 +1254,9 @@ export class World {
           `${name} kept resource ${String(free.id)} free while ${String(waiting)} acquires waited`,
         );
       }
-      if (waiting > this.acquiring(run) && counted < this.setup.max) {
+      if (waiting > this.acquiring(run) && counted < max) {
         this.fail(
-          `${name} had ${String(waiting)} acquires waiting, ${String(this.acquiring(run))} resources being acquired and ${String(counted)} of ${String(this.setup.max)} counted`,
+          `${name} had ${String(waiting)} acquires waiting, ${String(this.acquiring(run))} resources being acquired and ${String(counted)} of ${String(max)} counted`,
         );
       }
     }
