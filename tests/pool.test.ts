@@ -256,26 +256,44 @@ describe("contention", () => {
     expect(order).toStrictEqual([1, 2, 3, 4, 5]);
   });
 
-  test("50,000 waiting acquires don't slow each other down", async () => {
-    // tarn took them off an array with shift, which slows down past about
-    // 16,000 (MM-1277)
-    const jobs = 50_000;
-
-    const result = await withPool(B.of(0), { max: 1 })((acquire) =>
-      pipe(
-        Array.from({ length: jobs }, (_, job) => job),
-        TE.traverseArray((job) =>
+  test(
+    "waiting acquires don't slow each other down: a job takes about as long with 50,000 waiting as with 2,500",
+    // a timing, so a busy machine gets another go
+    { retry: 2 },
+    async () => {
+      // tarn took them off an array with shift, which slows down past about
+      // 16,000 (MM-1277): 1.0.0's jobs took 11 to 28 times as long with
+      // 50,000 waiting as with 2,500, and this pool's 2 to 4 times
+      const perJob = async (jobs: number) => {
+        const started = performance.now();
+        const result = await withPool(B.of(0), { max: 1 })((acquire) =>
           pipe(
-            acquire(),
-            B.use((n) => TE.right(n + job)),
+            Array.from({ length: jobs }, (_, job) => job),
+            TE.traverseArray((job) =>
+              pipe(
+                acquire(),
+                B.use((n) => TE.right(n + job)),
+              ),
+            ),
+            TE.map((all) => all.length),
           ),
-        ),
-        TE.map((all) => all.length),
-      ),
-    )();
+        )();
+        expect(result).toStrictEqual(E.right(jobs));
+        return (performance.now() - started) / jobs;
+      };
 
-    expect(result).toStrictEqual(E.right(jobs));
-  });
+      // the fastest of a few, after a warm-up, is the least noisy
+      await perJob(2_500);
+      let few = Infinity;
+      let many = Infinity;
+      for (let round = 0; round < 3; round += 1) {
+        few = Math.min(few, await perJob(2_500));
+        many = Math.min(many, await perJob(50_000));
+      }
+
+      expect(many / few).toBeLessThan(6);
+    },
+  );
 });
 
 describe("error types", () => {

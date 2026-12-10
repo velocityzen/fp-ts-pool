@@ -51,6 +51,13 @@ lists every change, how to spot affected code and what to write instead.
 - **No slowdown with many acquires waiting.** tarn took waiting acquires off
   the front of an array, which costs more the longer the array, past about
   16,000. The pool keeps them in a linked list.
+- **Brackets and tasks that break the rules don't break the pool.** A
+  resource's bracket that ends with something other than an Either fails
+  as if it threw a `TypeError`, and one that calls `use` again releases
+  only when the pool does. A use whose task returns no promise, or a
+  thenable that calls back twice, gives its resource back once. Each option
+  is read once, and a timeout named after one of `Object`'s methods, such
+  as `constructor`, is an unknown timeout.
 
 ## Docs and tests
 
@@ -66,11 +73,16 @@ lists every change, how to spot affected code and what to write instead.
   waited longest and a free one last back first out, at most `max` counted,
   every timeout exactly on time, each run keeping to its own pool's max and
   timeouts, no timer left once the pool closes, every failure reaching the
-  task it should, and every resource released exactly once. The nightly job
-  runs 2,000 cases of each, or `PROPERTY_TEST_CASES`.
-- Seeded bugs, from a lost resource to a timer left behind, check that the
-  tests catch what they should: each fails the unit tests, the state
-  machine or both.
+  task it should, and every resource released exactly once. Its resources'
+  brackets may call `use` twice or end with something other than an
+  Either, and its uses' tasks may return no promise or call back twice. The
+  nightly job runs 2,000 cases of each, or `PROPERTY_TEST_CASES`.
+- `npm run mutate` seeds 33 bugs into a copy of the pool, one at a time,
+  from a lost resource to a timer left behind, and checks that the tests
+  catch each; `--properties` checks what the state machine catches by
+  itself.
+- A test fails if a job takes 6 times as long with 50,000 acquires waiting
+  as with 2,500. On 1.0.0 it took 12 to 17 times as long.
 - Benchmarks, `npm run bench` and `npm run bench:scaling`, measure the pool
   against 1.0.0.
 

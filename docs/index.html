@@ -156,6 +156,13 @@ is a timeout longer than 2,147,483,647 ms (about 24.8 days), other than
 <li><strong>Throws and rejections</strong> in the resource&#39;s bracket or a function given to
 <code>B.use</code> give the resource back, and the TaskEither rejects with the
 original error once the pool has closed, as in fp-ts-bracket.</li>
+<li><strong>Brackets and tasks that break the rules</strong> don&#39;t break the pool. A
+resource&#39;s bracket that ends without calling <code>use</code> fails the acquire that
+has waited longest with an <code>Error</code>, and one that ends with something other
+than an Either fails as if it threw a <code>TypeError</code>. A bracket that calls
+<code>use</code> again waits with the first call, so it releases only when the pool
+does. A use whose task returns no promise, or a thenable that calls back
+twice, gives its resource back once.</li>
 </ul>
 <h2 id="options">Options</h2>
 <p><code>max</code> is required.</p>

@@ -23,6 +23,7 @@ import {
   type Pending,
   type PoolSetup,
   poolOptions,
+  type Task,
   World,
 } from "./world.js";
 
@@ -75,7 +76,19 @@ async function startJob(
   const throws = tc.draw(weighted(world.chaos, false, [true]), "use throws")
     ? tc.draw(shapes, "with")
     : null;
-  world.startJob(run, takes, together, throws);
+  // a use the pool calls as it is, whose task isn't a proper TaskEither:
+  // through fp-ts-bracket, it would be fp-ts-bracket's to cope with
+  const task =
+    together === "alone" && throws === null
+      ? tc.draw(
+          weighted<Task>(world.chaos, "promise", [
+            "calls back twice",
+            "no promise",
+          ]),
+          "task",
+        )
+      : "promise";
+  world.startJob(run, takes, together, throws, task);
   await flush(world);
 }
 
@@ -88,7 +101,9 @@ async function settle(
 ): Promise<void> {
   world.pending.splice(world.pending.indexOf(call), 1);
   const outcome =
-    how === "succeeds" ? "right" : tc.draw(outcomes(world.chaos), call.label);
+    how === "succeeds"
+      ? "right"
+      : tc.draw(outcomes(world.chaos, call.kind), call.label);
   const shape = outcome === "right" ? "error" : tc.draw(shapes, "with");
   call.settle(outcome, shape);
   await flush(world);
@@ -213,6 +228,9 @@ function tally(tc: TestCase, world: World): void {
     }
     if (timeout?.release !== undefined) {
       tc.event("a release timeout");
+    }
+    if (setup.useTwice) {
+      tc.event("a bracket that calls use twice");
     }
   }
   const differ = (key: (setup: PoolSetup) => unknown): boolean =>

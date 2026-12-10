@@ -16,15 +16,43 @@ export type Outcome<E, A> = Either<E, A> | Defect;
 
 const toDefect = (defect: unknown): Defect => ({ _tag: "Defect", defect });
 
+/** Whether `value` is a Left or a Right; reading `_tag` may throw. */
+function isEither(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const tag = (value as { readonly _tag?: unknown })._tag;
+  return tag === "Left" || tag === "Right";
+}
+
+/** What kind of value `value` is, for a message, without trusting it. */
+function kindOf(value: unknown): string {
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+  const type = typeof value;
+  return `${/^[aeiou]/.test(type) ? "an" : "a"} ${type}`;
+}
+
 /**
  * Calls `f` and runs the TaskEither it returns. It never throws or rejects:
- * a throw from either step, or a rejection, settles as a Defect.
+ * a throw from either step, a rejection, or an end that isn't an Either
+ * settles as a Defect. `what` names the TaskEither in that Defect.
  */
 export async function attempt<E, A>(
   f: () => TE.TaskEither<E, A>,
+  what: string,
 ): Promise<Outcome<E, A>> {
   try {
-    return await f()();
+    const ended: unknown = await f()();
+    if (isEither(ended)) {
+      return ended as Either<E, A>;
+    }
+    return toDefect(
+      new TypeError(
+        `fp-ts-pool: ${what} ended with ${kindOf(ended)}, not an Either`,
+      ),
+    );
   } catch (defect) {
     return toDefect(defect);
   }

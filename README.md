@@ -160,6 +160,13 @@ others is acquired, lent and released as one.
 - **Throws and rejections** in the resource's bracket or a function given to
   `B.use` give the resource back, and the TaskEither rejects with the
   original error once the pool has closed, as in fp-ts-bracket.
+- **Brackets and tasks that break the rules** don't break the pool. A
+  resource's bracket that ends without calling `use` fails the acquire that
+  has waited longest with an `Error`, and one that ends with something other
+  than an Either fails as if it threw a `TypeError`. A bracket that calls
+  `use` again waits with the first call, so it releases only when the pool
+  does. A use whose task returns no promise, or a thenable that calls back
+  twice, gives its resource back once.
 
 ## Options
 

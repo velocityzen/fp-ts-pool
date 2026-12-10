@@ -11,6 +11,7 @@ import {
   describe,
   type Falsy,
   failure,
+  isError,
   type Outcome,
   realTurn,
   resource,
@@ -50,7 +51,11 @@ import {
  *   fn's defect, or the first release that failed, or fn's result;
  * - no timer is left once the pool has closed;
  * - runs side by side, of one pool or of pools of their own, each keep to
- *   their own resources, max and timeouts.
+ *   their own resources, max and timeouts;
+ * - a resource's bracket that calls use twice, or a use whose task returns
+ *   no promise or calls back twice, changes none of this, and a bracket
+ *   that ends with something other than an Either fails with a TypeError,
+ *   as if it threw one.
  */
 
 // ---------------------------------------------------------------------------
@@ -132,6 +137,8 @@ export interface PoolSetup {
     | undefined;
   readonly kind: ResourceKind;
   readonly first: Falsy;
+  /** the resource's bracket calls use a second time, as it waits */
+  readonly useTwice: boolean;
 }
 
 const timeouts = gs.optional(gs.oneOf(span(1), gs.just(Infinity)));
@@ -155,7 +162,11 @@ export function drawPool(tc: TestCase): PoolSetup {
     gs.sampledFrom<Falsy>(["undefined", "null", "false", "NaN"]),
     "falsy",
   );
-  return { max, timeout, kind, first };
+  const useTwice = tc.draw(
+    gs.sampledFrom([false, false, false, true]),
+    "bracket calls use twice",
+  );
+  return { max, timeout, kind, first, useTwice };
 }
 
 export function poolOptions(setup: PoolSetup): PoolOptions {
@@ -180,9 +191,84 @@ function limitsOf({ max, timeout }: PoolSetup): Limits {
   };
 }
 
-/** how a call the machine settles ends, weighted by chaos */
-export const outcomes = (chaos: Chaos) =>
-  weighted<Outcome>(chaos, "right", ["left", "throw", "reject"]);
+/**
+ * How a call the machine settles ends, weighted by chaos. Only the
+ * resource's bracket can end with something other than an Either: the pool
+ * hands back whatever a use ends with.
+ */
+export const outcomes = (chaos: Chaos, kind?: Pending["kind"]) =>
+  weighted<Outcome>(
+    chaos,
+    "right",
+    kind === "acquire" || kind === "release"
+      ? ["left", "throw", "reject", "not an Either"]
+      : ["left", "throw", "reject"],
+  );
+
+/**
+ * What the resource's acquire or release ends with, as a Left, for its
+ * bracket to end with `value` instead. Told apart by identity, as a hostile
+ * failure throws as instanceof looks at it.
+ */
+interface EndsWith {
+  readonly value: unknown;
+}
+
+const endings = new WeakSet<object>();
+
+/**
+ * An end of `shape`. A hostile value would fail as the promise resolves with
+ * it, looking for `then`, before the pool sees it: undefined stands in.
+ */
+function endsWith(shape: Shape, label: string): EndsWith {
+  const ending = {
+    value: shape === "hostile" ? undefined : failure(shape, label),
+  };
+  endings.add(ending);
+  return ending;
+}
+
+const isEnding = (value: unknown): value is EndsWith =>
+  (typeof value === "object" || typeof value === "function") &&
+  value !== null &&
+  endings.has(value);
+
+/** What the world expects of the defect the pool makes of such an end. */
+const notEither = Symbol("a bracket that ended with something else");
+
+// isError first: a hostile value throws as instanceof looks at it
+const isNotEither = (value: unknown): boolean =>
+  isError(value) &&
+  value instanceof TypeError &&
+  /^fp-ts-pool: the resource's bracket ended with (undefined|null|an? \w+), not an Either$/.test(
+    value.message,
+  );
+
+/** How a job's use's task ends: as a task should, or not. */
+export type Task = "promise" | "calls back twice" | "no promise";
+
+/** A thenable that calls back twice as `promise` settles. */
+function callsBackTwice<A>(promise: Promise<A>): Promise<A> {
+  const thenable = {
+    then: (ok: (a: A) => unknown, ko: (error: unknown) => unknown) =>
+      promise.then(
+        (a) => {
+          ok(a);
+          return ok(a);
+        },
+        (error: unknown) => {
+          ko(error);
+          return ko(error);
+        },
+      ),
+  };
+  return thenable as unknown as Promise<A>;
+}
+
+const isThenable = (value: unknown): boolean =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as { readonly then?: unknown }).then === "function";
 
 // ---------------------------------------------------------------------------
 // the model
@@ -194,7 +280,10 @@ type Ended =
   | { readonly tag: "defect"; readonly value: unknown };
 
 const same = (a: Ended, b: Ended): boolean =>
-  a.tag === b.tag && Object.is(a.value, b.value);
+  a.tag === b.tag &&
+  (Object.is(a.value, b.value) ||
+    (a.value === notEither && isNotEither(b.value)) ||
+    (b.value === notEither && isNotEither(a.value)));
 
 const show = (ended: Ended): string =>
   `${ended.tag === "defect" ? "a defect" : ended.tag === "left" ? "Left" : "Right"} ${describe(ended.value)}`;
@@ -262,6 +351,7 @@ interface Job {
   readonly run: Run;
   readonly late: boolean;
   readonly throws: Shape | null;
+  readonly task: Task;
   readonly token: symbol;
   result: Ended | undefined;
 }
@@ -377,14 +467,37 @@ export class World {
   // -------------------------------------------------------------------------
   // the resource
 
-  /**
-   * The resource's bracket, for every pool: it makes the resources of the
-   * calling run's kind, and waits as long as that run's pool.
-   */
-  readonly resource: B.Bracket<unknown, unknown> = B.Bracket(
+  private readonly proper: B.Bracket<unknown, unknown> = B.Bracket(
     () => this.create(),
     (value) => () => this.release(value),
   );
+
+  /**
+   * The resource's bracket, for every pool: it makes the resources of the
+   * calling run's kind, and waits as long as that run's pool. It calls use a
+   * second time if the run's setup says so, and ends with undefined if the
+   * machine settles its acquire or release so.
+   */
+  readonly resource: B.Bracket<unknown, unknown> = (use) => () => {
+    const id = currentRun.getStore();
+    const twice = id !== undefined && this.runs.at(id)?.setup.useTwice;
+    const held = twice
+      ? (value: unknown) => () => {
+          this.note("a resource's bracket called use twice");
+          void use(value)();
+          return use(value)();
+        }
+      : use;
+    return this.proper(held)().then((ended) => {
+      if (E.isLeft(ended) && isEnding(ended.left)) {
+        this.note(
+          "a resource's bracket ended with something other than an Either",
+        );
+        return ended.left.value as never;
+      }
+      return ended;
+    });
+  };
 
   private create(): Promise<E.Either<unknown, unknown>> {
     this.events += 1;
@@ -429,7 +542,10 @@ export class World {
           return E.right(value);
         }
 
-        const failed = failure(shape, `acquire ${String(id)}`);
+        const failed =
+          outcome === "not an Either"
+            ? notEither
+            : failure(shape, `acquire ${String(id)}`);
         const ended: Ended = {
           tag: outcome === "left" ? "left" : "defect",
           value: failed,
@@ -441,6 +557,9 @@ export class World {
             run.owed.push({ loan: oldest, failure: ended });
           }
           run.routable.push(ended);
+        }
+        if (outcome === "not an Either") {
+          return E.left(endsWith(shape, `acquire ${String(id)}`));
         }
         if (outcome === "left") {
           return E.left(failed);
@@ -503,7 +622,10 @@ export class World {
           }
           return E.right(undefined);
         }
-        const failed = failure(shape, `release ${String(seq)}`);
+        const failed =
+          outcome === "not an Either"
+            ? notEither
+            : failure(shape, `release ${String(seq)}`);
         if (release !== undefined) {
           release.ended = {
             at: this.now,
@@ -511,6 +633,9 @@ export class World {
             as: { tag: outcome === "left" ? "left" : "defect", value: failed },
           };
           this.note("a release failed");
+        }
+        if (outcome === "not an Either") {
+          return E.left(endsWith(shape, `release ${String(seq)}`));
         }
         if (outcome === "left") {
           return E.left(failed);
@@ -691,6 +816,7 @@ export class World {
     takes: number,
     together: "alone" | "at once" | "in turn",
     throws: Shape | null,
+    task: Task,
   ): void {
     this.events += 1;
     const acquire = run.acquire;
@@ -703,6 +829,7 @@ export class World {
       run,
       late: run.closing,
       throws,
+      task,
       token: Symbol(`job ${String(this.jobs.length)}`),
       result: undefined,
     };
@@ -719,10 +846,10 @@ export class World {
         : together === "at once"
           ? B.sequenceArray(loans)
           : B.sequenceSeqArray(loans);
-    const task = B.use(this.use(job))(all);
+    const program = B.use(this.use(job))(all);
 
     void currentRun
-      .run(run.id, () => task())
+      .run(run.id, () => program())
       .then(
         (result) => {
           job.result = E.isRight(result)
@@ -735,12 +862,22 @@ export class World {
       );
   }
 
-  /** The job's use: throws at once if drawn so, else waits for the machine. */
+  /**
+   * The job's use: throws at once if drawn so, or has a task that ends at
+   * once with no promise, else waits for the machine.
+   */
   private use(job: Job) {
     return (): TE.TaskEither<unknown, unknown> => {
       this.events += 1;
       if (job.throws !== null) {
         throw failure(job.throws, `job ${String(job.id)}`);
+      }
+      if (job.task === "no promise") {
+        this.note("a use's task returned no promise");
+        return (() => E.right(job.token)) as unknown as TE.TaskEither<
+          unknown,
+          unknown
+        >;
       }
       return () =>
         this.later(
@@ -826,14 +963,20 @@ export class World {
         this.useEnded(loan, { tag: "defect", value: defect });
         throw defect;
       }
-      return task().then(
+      const ran: unknown = task();
+      const endedOf = (result: E.Either<unknown, T>): Ended =>
+        E.isRight(result)
+          ? { tag: "right", value: result.right }
+          : { tag: "left", value: result.left };
+      if (!isThenable(ran)) {
+        // a task that ended at once, with no promise
+        this.useEnded(loan, endedOf(ran as E.Either<unknown, T>));
+        return ran as Promise<E.Either<unknown, T>>;
+      }
+
+      const settled = (ran as Promise<E.Either<unknown, T>>).then(
         (result) => {
-          this.useEnded(
-            loan,
-            E.isRight(result)
-              ? { tag: "right", value: result.right }
-              : { tag: "left", value: result.left },
-          );
+          this.useEnded(loan, endedOf(result));
           return result;
         },
         (defect: unknown) => {
@@ -841,6 +984,11 @@ export class World {
           throw defect;
         },
       );
+      if (loan.job.task === "calls back twice") {
+        this.note("a use's task called back twice");
+        return callsBackTwice(settled);
+      }
+      return settled;
     };
   }
 

@@ -172,8 +172,12 @@ export const describe = (value: unknown): string => {
 /** How often things fail: 0, never; 3, as often as not. */
 export type Chaos = 0 | 1 | 2 | 3;
 
-/** How a call the machine settles ends. */
-export type Outcome = "right" | "left" | "throw" | "reject";
+/**
+ * How a call the machine settles ends. "not an Either", for a resource's
+ * acquire or release, makes the resource's bracket end with the failure
+ * value, which isn't an Either.
+ */
+export type Outcome = "right" | "left" | "throw" | "reject" | "not an Either";
 
 /** the longest span, in fake ms */
 const longest = 40_000;

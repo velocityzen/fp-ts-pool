@@ -82,8 +82,10 @@ const defaults = { acquire: 30_000, use: Infinity, release: 5_000 } as const;
 
 type Step = keyof typeof defaults;
 
+const steps: ReadonlyArray<Step> = ["acquire", "use", "release"];
+
 function isStep(key: string): key is Step {
-  return key in defaults;
+  return Object.hasOwn(defaults, key);
 }
 
 /**
@@ -92,8 +94,27 @@ function isStep(key: string): key is Step {
  */
 const longestTimer = 2 ** 31 - 1;
 
-/** What's wrong with the arguments, if anything. */
-function invalid(resource: unknown, options: unknown): string | undefined {
+/** An option's value in a message: a primitive as it is, else its type. */
+function shown(value: unknown): string {
+  if (typeof value === "function") {
+    return "a function";
+  }
+  return typeof value === "object" && value !== null
+    ? "an object"
+    : String(value);
+}
+
+/** The options, checked, with the default for each timeout not given. */
+interface Parsed {
+  readonly max: number;
+  readonly timeout: Readonly<Record<Step, number>>;
+}
+
+/**
+ * Reads each option once and checks it, so that the pool uses what was
+ * checked: the options, or what's wrong with the arguments.
+ */
+function parse(resource: unknown, options: unknown): Parsed | string {
   if (typeof resource !== "function") {
     return "the resource must be a Bracket";
   }
@@ -107,26 +128,32 @@ function invalid(resource: unknown, options: unknown): string | undefined {
     return `unknown option ${unknown}`;
   }
   if (typeof max !== "number" || !Number.isInteger(max) || max < 1) {
-    return `max must be a whole number, at least 1, not ${String(max)}`;
+    return `max must be a whole number, at least 1, not ${shown(max)}`;
   }
   if (typeof timeout !== "object" || timeout === null) {
     return "timeout must be an object";
   }
 
-  for (const [key, ms] of Object.entries(timeout)) {
-    if (!isStep(key)) {
-      return `unknown timeout ${key}`;
+  const unknownStep = Object.keys(timeout).find((key) => !isStep(key));
+  if (unknownStep !== undefined) {
+    return `unknown timeout ${unknownStep}`;
+  }
+  const parsed: Record<Step, number> = { ...defaults };
+  for (const step of steps) {
+    const ms = (timeout as Partial<Record<Step, unknown>>)[step];
+    if (ms === undefined) {
+      continue;
     }
     if (
-      ms !== undefined &&
-      (typeof ms !== "number" ||
-        !(ms >= 0 && (ms <= longestTimer || ms === Infinity)))
+      typeof ms !== "number" ||
+      !(ms >= 0 && (ms <= longestTimer || ms === Infinity))
     ) {
-      return `timeout.${key} must be from 0 to ${String(longestTimer)} ms, or Infinity, not ${String(ms)}`;
+      return `timeout.${step} must be from 0 to ${String(longestTimer)} ms, or Infinity, not ${shown(ms)}`;
     }
+    parsed[step] = ms;
   }
 
-  return undefined;
+  return { max, timeout: parsed };
 }
 
 // -------------------------------------------------------------------------
@@ -481,7 +508,9 @@ function grow<E, R>(state: State<E, R>): void {
  */
 function create<E, R>(state: State<E, R>): void {
   let resource: Resource<E, R> | undefined;
+  /** the pool no longer waits for it: what arrives is released at once */
   let abandoned = false;
+  let held: Promise<E.Either<E, void>> | undefined;
 
   state.creating += 1;
   const timed = deadline(state.acquires, () => {
@@ -492,16 +521,12 @@ function create<E, R>(state: State<E, R>): void {
   });
   track(state.acquires, timed);
 
+  // a bracket that calls use again gets nothing more from the pool: it waits
+  // with the first call, so it releases only once the pool retires it
   const hold =
     (value: R): TE.TaskEither<E, void> =>
     () =>
-      new Promise((resolve) => {
-        // a bracket that calls use again gets nothing more from the pool
-        if (resource !== undefined) {
-          resolve(E.right(undefined));
-          return;
-        }
-
+      (held ??= new Promise((resolve) => {
         resource = {
           value,
           retire: () => {
@@ -518,35 +543,41 @@ function create<E, R>(state: State<E, R>): void {
         state.creating -= 1;
         state.live += 1;
         deliver(state, resource);
-      });
+      }));
 
-  void attempt(() => state.resource(hold)).then((outcome) => {
-    if (resource !== undefined) {
-      resource.released(outcome);
-      return;
-    }
-    if (abandoned) {
-      return;
-    }
-
-    // the acquire failed: the oldest acquire waiting hears of it
-    untrack(state.acquires, timed);
-    state.creating -= 1;
-    const waiter = shift(state);
-    if (waiter !== undefined) {
-      if (outcome._tag === "Left") {
-        waiter.resolve(outcome);
-      } else {
-        waiter.reject(
-          outcome._tag === "Defect"
-            ? outcome.defect
-            : new Error("fp-ts-pool: the resource's bracket never called use"),
-        );
+  void attempt(() => state.resource(hold), "the resource's bracket").then(
+    (outcome) => {
+      if (resource !== undefined) {
+        resource.released(outcome);
+        return;
       }
-    }
-    grow(state);
-    settle(state);
-  });
+      if (abandoned) {
+        return;
+      }
+
+      // the acquire failed: the oldest acquire waiting hears of it, and a use
+      // the bracket calls later is released at once
+      abandoned = true;
+      untrack(state.acquires, timed);
+      state.creating -= 1;
+      const waiter = shift(state);
+      if (waiter !== undefined) {
+        if (outcome._tag === "Left") {
+          waiter.resolve(outcome);
+        } else {
+          waiter.reject(
+            outcome._tag === "Defect"
+              ? outcome.defect
+              : new Error(
+                  "fp-ts-pool: the resource's bracket never called use",
+                ),
+          );
+        }
+      }
+      grow(state);
+      settle(state);
+    },
+  );
 }
 
 /** Hands a resource to the oldest acquire waiting, or frees it. */
@@ -637,7 +668,8 @@ function lend<E, R, T>(
 ): Promise<E.Either<E | PoolError, T>> {
   let used: Promise<E.Either<E | PoolError, T>>;
   try {
-    used = use(resource.value)();
+    // a promise settles once, whatever the task returned
+    used = Promise.resolve(use(resource.value)());
   } catch (defect) {
     used = Promise.resolve().then(() => {
       throw defect;
@@ -731,24 +763,26 @@ function open<E, R>(
   options: PoolOptions,
 ): TE.TaskEither<PoolError, State<E, R>> {
   return () => {
-    const message = invalid(resource, options);
-    if (message !== undefined) {
-      return Promise.resolve(E.left({ _tag: "InvalidPoolOptions", message }));
+    const parsed = parse(resource, options);
+    if (typeof parsed === "string") {
+      return Promise.resolve(
+        E.left({ _tag: "InvalidPoolOptions", message: parsed }),
+      );
     }
 
-    const timeout = options.timeout ?? {};
+    const { max, timeout } = parsed;
     return Promise.resolve(
       E.right({
         resource,
-        max: options.max,
+        max,
         closing: false,
         free: [],
         first: undefined,
         last: undefined,
         waiting: 0,
-        acquires: deadlines(timeout.acquire ?? defaults.acquire),
-        uses: deadlines(timeout.use ?? defaults.use),
-        releases: deadlines(timeout.release ?? defaults.release),
+        acquires: deadlines(timeout.acquire),
+        uses: deadlines(timeout.use),
+        releases: deadlines(timeout.release),
         creating: 0,
         live: 0,
         releasing: 0,

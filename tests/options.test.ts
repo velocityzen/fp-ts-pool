@@ -56,6 +56,12 @@ describe("invalid options", () => {
       "max must be a whole number, at least 1, not 2",
     ],
     [
+      "a max that's an object",
+      B.of(1),
+      { max: { valueOf: () => 1 } },
+      "max must be a whole number, at least 1, not an object",
+    ],
+    [
       "timeouts that aren't an object",
       B.of(1),
       { max: 1, timeout: null },
@@ -86,6 +92,30 @@ describe("invalid options", () => {
       "timeout.release must be from 0 to 2147483647 ms, or Infinity, not 2147483648",
     ],
     [
+      "a timeout that's a function",
+      B.of(1),
+      { max: 1, timeout: { use: () => 1_000 } },
+      "timeout.use must be from 0 to 2147483647 ms, or Infinity, not a function",
+    ],
+    [
+      "a timeout named after one of Object's methods",
+      B.of(1),
+      { max: 1, timeout: { constructor: 5 } },
+      "unknown timeout constructor",
+    ],
+    [
+      "a timeout named __proto__, as JSON.parse makes one",
+      B.of(1),
+      { max: 1, timeout: JSON.parse('{ "__proto__": 5 }') as unknown },
+      "unknown timeout __proto__",
+    ],
+    [
+      "a timeout inherited from a prototype",
+      B.of(1),
+      { max: 1, timeout: Object.create({ acquire: NaN }) as unknown },
+      "timeout.acquire must be from 0 to 2147483647 ms, or Infinity, not NaN",
+    ],
+    [
       "a timeout that isn't a number",
       B.of(1),
       { max: 1, timeout: { acquire: "1000" } },
@@ -108,5 +138,20 @@ describe("valid options", () => {
     ],
   ])("%s", async (_, options) => {
     expect(await run(B.of(1), options)).toStrictEqual(E.right(1));
+  });
+
+  test("each option is read once, so what's checked is what's used", async () => {
+    let reads = 0;
+    const options = {
+      get max() {
+        reads += 1;
+        // a max of 0 would leave the acquire waiting
+        return reads === 1 ? 1 : 0;
+      },
+      timeout: { acquire: 100 },
+    };
+
+    expect(await run(B.of(1), options)).toStrictEqual(E.right(1));
+    expect(reads).toBe(1);
   });
 });
