@@ -20,7 +20,9 @@ lists every change, how to spot affected code and what to write instead.
 - **A failed destroy fails the program.** Every failure is recorded, while
   the pool runs and when it closes, including a destroy that outlives
   `destroyTimeoutMillis`. Once every resource is destroyed, the first one
-  fails the program. tarn used to pass them only to `log`.
+  fails the program. tarn used to pass them only to `log`. Closing waits,
+  up to `destroyTimeoutMillis`, for destroys still running, including those
+  of resources whose create timed out.
 - **Throws and rejections give the resource back** and destroy the pool, and
   then the program rejects with the original error.
 - **Error types join.** `create`, `destroy`, `validate` and your function

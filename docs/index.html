@@ -144,6 +144,10 @@ failure, whether it comes while the pool runs (an invalid or idle resource)
 or when it closes, and the first one fails the program once every resource
 is destroyed, even if the program succeeded. A destroy that outlives
 <code>destroyTimeoutMillis</code> counts as a failure. <code>log</code> hears about each one.</p></li>
+<li><p><strong>Closing waits for destroys</strong>, up to <code>destroyTimeoutMillis</code>, including
+those of resources whose create outlived <code>createTimeoutMillis</code>. A create
+still running when the pool closes has its resource destroyed when it
+arrives, after the program ends, and only <code>log</code> hears if that fails.</p></li>
 <li><p><strong>Timeouts</strong> are Lefts that say how long the acquire waited and how full
 the pool was:</p>
 <pre class="code"><code>fp<span class="tok-punctuation">-</span>ts<span class="tok-punctuation">-</span>pool<span class="tok-punctuation">:</span> no resource after <span class="tok-number">30001</span> ms<span class="tok-punctuation">,</span> <span class="tok-keyword">with</span> <span class="tok-number">10</span> <span class="tok-keyword">of</span> <span class="tok-number">10</span> <span class="tok-keyword">in</span> use</code></pre>

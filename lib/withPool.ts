@@ -61,6 +61,11 @@ export interface WithPoolOptions<R, E = Error> extends Omit<
    * Destroys a resource. The pool destroys every resource when it closes, and
    * idle and invalid ones before that. Every failure is recorded, and the
    * first fails the pool's release once all the others are destroyed.
+   *
+   * The release waits up to `destroyTimeoutMillis` for destroys still
+   * running. A create that outlives `createTimeoutMillis` and is still
+   * running when the pool closes has its resource destroyed when it
+   * arrives, after the release; only `log` hears if that fails.
    */
   readonly destroy: (resource: R) => TE.TaskEither<E, void>;
   /**
@@ -89,11 +94,16 @@ export type Acquire<E, R> = () => B.Bracket<E, R>;
 interface State<R, E> {
   readonly tarn: Pool<Box<R>>;
   readonly max: number;
+  readonly destroyTimeoutMillis: number;
   closed: boolean;
+  /** destroys still running, by resource, but for those tarn gave up on */
+  readonly destroying: Map<Box<R>, Promise<void>>;
   /** the last create that failed, unless one has succeeded since */
   lastCreateFailure: Failure<E> | undefined;
   /** the first destroy that failed */
   destroyFailure: Failure<E | Error> | undefined;
+  /** records a destroy that failed, and tells log */
+  readonly recordDestroyFailure: (failure: Failure<E | Error>) => void;
 }
 
 const open = <R, E>(
@@ -135,19 +145,27 @@ function createState<R, E>({
       }),
     // Never rejects: tarn ignores the promise when it destroys a resource
     // whose create outlived createTimeoutMillis, so a rejection there would
-    // be unhandled. Failures are recorded and reported when the pool closes.
-    destroy: (resource) =>
-      attempt(() => destroy(resource.value)).then((outcome) => {
-        if (outcome._tag !== "Right") {
-          recordDestroyFailure(outcome);
-        }
-      }),
+    // be unhandled. Failures are recorded and reported when the pool closes,
+    // which waits for the destroys still running.
+    destroy: (resource) => {
+      const destroying = attempt(() => destroy(resource.value)).then(
+        (outcome) => {
+          state.destroying.delete(resource);
+          if (outcome._tag !== "Right") {
+            recordDestroyFailure(outcome);
+          }
+        },
+      );
+      state.destroying.set(resource, destroying);
+      return destroying;
+    },
     validate: validate === undefined ? undefined : validator(validate),
   });
 
   // a destroy that outlives destroyTimeoutMillis is abandoned by tarn, which
   // reports it here and nowhere else
-  tarn.on("destroyFail", (_, __, error) => {
+  tarn.on("destroyFail", (_, resource, error) => {
+    state.destroying.delete(resource);
     recordDestroyFailure(
       left(new Error("fp-ts-pool: destroy timed out", { cause: error })),
     );
@@ -156,9 +174,13 @@ function createState<R, E>({
   const state: State<R, E> = {
     tarn,
     max: options.max,
+    // tarn's default, which it keeps to itself
+    destroyTimeoutMillis: options.destroyTimeoutMillis ?? 5000,
     closed: false,
+    destroying: new Map(),
     lastCreateFailure: undefined,
     destroyFailure: undefined,
+    recordDestroyFailure,
   };
 
   return state;
@@ -182,25 +204,71 @@ function validator<R, E>(
   return check as unknown as (resource: Box<R>) => boolean;
 }
 
+// lib builds without DOM or Node types; every host tarn runs on has these
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(timer: unknown): void;
+
+/**
+ * Waits for the destroys still running once tarn has closed, at most
+ * `destroyTimeoutMillis`, as tarn does for its own. tarn destroys a resource
+ * whose create outlived `createTimeoutMillis` when it arrives, and doesn't
+ * wait for that.
+ */
+function settleDestroys<R, E>(state: State<R, E>): Promise<void> {
+  if (state.destroying.size === 0) {
+    return Promise.resolve();
+  }
+
+  let timer: unknown;
+  const deadline = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => {
+      resolve("late");
+    }, state.destroyTimeoutMillis);
+  });
+
+  const wait = (): Promise<void> =>
+    Promise.race([Promise.all(state.destroying.values()), deadline]).then(
+      (settled) => {
+        if (settled === "late") {
+          state.destroying.forEach(() => {
+            state.recordDestroyFailure(
+              left(new Error("fp-ts-pool: destroy timed out")),
+            );
+          });
+          state.destroying.clear();
+        }
+        // a resource can arrive, and start being destroyed, meanwhile
+        return state.destroying.size === 0 ? undefined : wait();
+      },
+    );
+
+  return wait().finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 const close =
   <R, E>(state: State<R, E>): TE.TaskEither<E | Error, void> =>
   () => {
     state.closed = true;
 
-    return state.tarn.destroy().then(() => {
-      const failure = state.destroyFailure;
+    return state.tarn
+      .destroy()
+      .then(() => settleDestroys(state))
+      .then(() => {
+        const failure = state.destroyFailure;
 
-      if (failure === undefined) {
-        return E.right(undefined);
-      }
+        if (failure === undefined) {
+          return E.right(undefined);
+        }
 
-      if (failure._tag === "Left") {
-        return failure;
-      }
+        if (failure._tag === "Left") {
+          return failure;
+        }
 
-      // a defect stays a rejection, as in fp-ts-bracket
-      throw failure.defect;
-    });
+        // a defect stays a rejection, as in fp-ts-bracket
+        throw failure.defect;
+      });
   };
 
 const acquireBox =

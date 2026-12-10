@@ -309,6 +309,93 @@ describe("destroy", () => {
     expect(E.isLeft(result) && result.left.cause).toBeInstanceOf(TimeoutError);
   });
 
+  // tarn destroys the resource of a create that outlived createTimeoutMillis
+  // when it arrives, and its destroy() didn't wait for that, so the run
+  // settled first and the failure was lost (MM-1270)
+  const late = (destroy: TE.TaskEither<Error, void>) =>
+    withPool({
+      create: () => pipe(T.delay(20)(T.of(1)), TE.fromTask),
+      destroy: () => destroy,
+      min: 0,
+      max: 1,
+      createTimeoutMillis: 10,
+      destroyTimeoutMillis: 50,
+    })((acquire) =>
+      pipe(
+        // fails at 10 ms, when the create times out
+        useResource(acquire),
+        TE.orElse(() => TE.right(0)),
+        // the resource arrives at 20 ms, while fn still runs, and tarn
+        // starts destroying it
+        TE.tapTask(() => T.delay(15)(T.of(undefined))),
+      ),
+    );
+
+  test("the pool waits for the destroy of a resource whose create timed out, and reports its failure", async () => {
+    const failed = new Error("cannot close the late one");
+
+    const result = await late(
+      pipe(
+        T.delay(30)(T.of(undefined)),
+        TE.fromTask,
+        TE.flatMap(() => TE.left(failed)),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.left(failed));
+  });
+
+  test("the pool also waits for a resource that arrives while it waits", async () => {
+    const destroyed: Array<number> = [];
+
+    const result = await withPool({
+      // both creates time out at 10 ms; their resources arrive at 20 and 40
+      create: (() => {
+        let n = 0;
+        return () => {
+          n += 1;
+          return pipe(T.delay(20 * n)(T.of(n)), TE.fromTask);
+        };
+      })(),
+      destroy: (resource) =>
+        pipe(
+          T.delay(30)(T.of(undefined)),
+          TE.fromTask,
+          TE.map(() => {
+            destroyed.push(resource);
+          }),
+        ),
+      min: 0,
+      max: 2,
+      createTimeoutMillis: 10,
+    })((acquire) =>
+      pipe(
+        B.sequenceT(acquire(), acquire()),
+        B.use(() => TE.right(undefined)),
+        TE.orElse(() => TE.right(undefined)),
+        // the pool closes at 25 ms, while resource 1 is being destroyed;
+        // resource 2 arrives at 40, before that destroy ends at 50
+        TE.tapTask(() => T.delay(15)(T.of(undefined))),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.right(undefined));
+    expect(destroyed).toStrictEqual([1, 2]);
+  });
+
+  test("the pool waits for that destroy at most destroyTimeoutMillis", async () => {
+    const started = Date.now();
+
+    const result = await late(
+      pipe(T.delay(1000)(T.of(undefined)), TE.fromTask),
+    )();
+
+    expect(result).toStrictEqual(
+      E.left(new Error("fp-ts-pool: destroy timed out")),
+    );
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
   test("log hears about each failure, and a log that throws changes nothing", async () => {
     const log = vi.fn((message: string) => {
       if (message.startsWith("fp-ts-pool")) {

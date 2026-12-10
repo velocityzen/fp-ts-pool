@@ -147,6 +147,10 @@ const program = pipe(
   or when it closes, and the first one fails the program once every resource
   is destroyed, even if the program succeeded. A destroy that outlives
   `destroyTimeoutMillis` counts as a failure. `log` hears about each one.
+- **Closing waits for destroys**, up to `destroyTimeoutMillis`, including
+  those of resources whose create outlived `createTimeoutMillis`. A create
+  still running when the pool closes has its resource destroyed when it
+  arrives, after the program ends, and only `log` hears if that fails.
 - **Timeouts** are Lefts that say how long the acquire waited and how full
   the pool was:
 

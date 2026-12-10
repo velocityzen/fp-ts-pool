@@ -70,7 +70,9 @@ the pool runs (an invalid or idle resource) or when the pool closes. Once
 every resource is destroyed, the first failure fails the program: a Left
 as that Left, a throw or a rejection as a rejection. A destroy that
 outlives `destroyTimeoutMillis` counts too, with the message
-`fp-ts-pool: destroy timed out`.
+`fp-ts-pool: destroy timed out`. Closing waits up to that long for
+destroys still running; only a create still running when the pool closes
+has its resource destroyed afterwards, with failures going to `log`.
 
 **Spot it:** a `destroy` that can fail in a way you don't care about, such
 as closing a connection the server has already dropped.
