@@ -1,0 +1,409 @@
+import { Bracket as B } from "fp-ts-bracket";
+import * as E from "fp-ts/lib/Either.js";
+import { pipe } from "fp-ts/lib/function.js";
+import * as T from "fp-ts/lib/Task.js";
+import * as TE from "fp-ts/lib/TaskEither.js";
+import { TimeoutError } from "tarn";
+import { describe, expect, test, vi } from "vitest";
+import { withPool } from "../lib/index.js";
+import { createResources, sleep } from "./fixtures.js";
+
+const useResource = <R>(acquire: () => B.Bracket<Error, R>) =>
+  pipe(
+    acquire(),
+    B.use((resource) => TE.right(resource)),
+  );
+
+const leftOf = async <A>(run: TE.TaskEither<Error, A>): Promise<Error> => {
+  const result = await run();
+  if (E.isRight(result)) {
+    throw new Error(`expected a Left, got Right(${String(result.right)})`);
+  }
+  return result.left;
+};
+
+// a failing create was retried every 200 ms until the acquire timed out,
+// 30 s by default, and timeouts said "operation timed out for an unknown
+// reason" (MM-1202)
+describe("create", () => {
+  test("a Left is the acquire's Left at once", async () => {
+    const down = new Error("cannot connect");
+    let creates = 0;
+
+    const started = Date.now();
+    const error = await leftOf(
+      withPool({
+        create: () => {
+          creates += 1;
+          return TE.left(down);
+        },
+        destroy: () => TE.right(undefined),
+        min: 0,
+        max: 1,
+      })(useResource),
+    );
+
+    expect(error).toBe(down);
+    expect(creates).toBe(1);
+    expect(Date.now() - started).toBeLessThan(150);
+  });
+
+  test("with propagateCreateError: false, it retries until the acquire times out, and the timeout carries the last error", async () => {
+    const down = new Error("cannot connect");
+    let creates = 0;
+
+    const error = await leftOf(
+      withPool({
+        create: () => {
+          creates += 1;
+          return TE.left(down);
+        },
+        destroy: () => TE.right(undefined),
+        min: 0,
+        max: 1,
+        propagateCreateError: false,
+        createRetryIntervalMillis: 10,
+        acquireTimeoutMillis: 100,
+      })(useResource),
+    );
+
+    expect(error.message).toMatch(
+      /^fp-ts-pool: no resource after \d+ ms, with 0 of 1 in use$/,
+    );
+    expect(error.cause).toBe(down);
+    expect(creates).toBeGreaterThan(1);
+  });
+
+  test("with propagateCreateError: false, a create that recovers hands out its resource", async () => {
+    let creates = 0;
+
+    const result = await withPool({
+      create: () => {
+        creates += 1;
+        return creates < 3 ? TE.left(new Error("not yet")) : TE.right(creates);
+      },
+      destroy: () => TE.right(undefined),
+      min: 0,
+      max: 1,
+      propagateCreateError: false,
+      createRetryIntervalMillis: 5,
+    })(useResource)();
+
+    expect(result).toStrictEqual(E.right(3));
+  });
+
+  test("a create that outlives createTimeoutMillis fails the acquire, and its resource is destroyed when it arrives", async () => {
+    let destroyed = 0;
+
+    const error = await leftOf(
+      withPool({
+        create: () => pipe(T.delay(60)(T.of(1)), TE.fromTask),
+        destroy: () =>
+          TE.fromIO(() => {
+            destroyed += 1;
+          }),
+        min: 0,
+        max: 1,
+        createTimeoutMillis: 10,
+      })(useResource),
+    );
+
+    expect(error.message).toMatch(/^fp-ts-pool: no resource after \d+ ms/);
+    expect(error.cause).toBeInstanceOf(TimeoutError);
+    await sleep(100);
+    expect(destroyed).toBe(1);
+  });
+});
+
+describe("timeouts", () => {
+  test("an acquire that waits past acquireTimeoutMillis says how full the pool was", async () => {
+    const resources = createResources();
+
+    // max 1, so the inner acquire waits for the resource the outer one holds
+    const error = await leftOf(
+      withPool({
+        ...resources.factory,
+        min: 0,
+        max: 1,
+        acquireTimeoutMillis: 50,
+      })((acquire) =>
+        pipe(
+          acquire(),
+          B.use(() => useResource(acquire)),
+        ),
+      ),
+    );
+
+    expect(error.message).toMatch(
+      /^fp-ts-pool: no resource after \d+ ms, with 1 of 1 in use$/,
+    );
+    expect(error.cause).toBeInstanceOf(TimeoutError);
+    expect(resources.log).toStrictEqual(["create 1", "destroy 1"]);
+  });
+
+  test("one parallel group can't acquire more than max resources", async () => {
+    const resources = createResources();
+
+    const error = await leftOf(
+      withPool({
+        ...resources.factory,
+        min: 0,
+        max: 2,
+        acquireTimeoutMillis: 50,
+      })((acquire) =>
+        pipe(
+          B.sequenceT(acquire(), acquire(), acquire()),
+          B.use(() => TE.right(undefined)),
+        ),
+      ),
+    );
+
+    expect(error.message).toMatch(/with 2 of 2 in use$/);
+    expect(resources.created).toBe(2);
+    expect(resources.live).toBe(0);
+  });
+});
+
+// tarn caught destroy's failures and only passed them to log, so a run whose
+// destroy failed returned Right (MM-1201)
+describe("destroy", () => {
+  test("a Left fails the run once every resource is destroyed", async () => {
+    const resources = createResources();
+    const failed = new Error("cannot close 1");
+
+    const result = await withPool({
+      create: resources.factory.create,
+      destroy: (resource) =>
+        resource === 1
+          ? pipe(
+              resources.factory.destroy(resource),
+              TE.flatMap(() => TE.left(failed)),
+            )
+          : resources.factory.destroy(resource),
+      min: 0,
+      max: 2,
+    })((acquire) =>
+      pipe(
+        B.sequenceT(acquire(), acquire()),
+        B.use(() => TE.right("done")),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.left(failed));
+    expect(resources.live).toBe(0);
+  });
+
+  test.each([
+    [
+      "throws",
+      () => {
+        throw new Error("boom");
+      },
+    ],
+    ["rejects", () => () => Promise.reject(new Error("boom"))],
+  ])(
+    "one that %s makes the run reject once every resource is destroyed",
+    async (_, failing) => {
+      const resources = createResources();
+
+      const run = withPool({
+        create: resources.factory.create,
+        destroy: (resource) =>
+          resource === 1
+            ? pipe(
+                resources.factory.destroy(resource),
+                TE.flatMap(failing as () => TE.TaskEither<Error, void>),
+              )
+            : resources.factory.destroy(resource),
+        min: 0,
+        max: 2,
+      })((acquire) =>
+        pipe(
+          B.sequenceT(acquire(), acquire()),
+          B.use(() => TE.right("done")),
+        ),
+      );
+
+      await expect(run()).rejects.toThrow("boom");
+      expect(resources.live).toBe(0);
+    },
+  );
+
+  test("a failure while the pool runs is reported when it closes", async () => {
+    const resources = createResources();
+    const failed = new Error("cannot close 1");
+
+    // validate rejects resource 1, so tarn destroys it during the run
+    const result = await withPool({
+      create: resources.factory.create,
+      destroy: (resource) =>
+        pipe(
+          resources.factory.destroy(resource),
+          TE.flatMap(() =>
+            resource === 1 ? TE.left(failed) : TE.right(undefined),
+          ),
+        ),
+      validate: (resource) => TE.right(resource !== 1),
+      min: 0,
+      max: 1,
+    })(useResource)();
+
+    expect(result).toStrictEqual(E.left(failed));
+    expect(resources.log).toStrictEqual([
+      "create 1",
+      "destroy 1",
+      "create 2",
+      "destroy 2",
+    ]);
+  });
+
+  test("a failure while reaping idle resources is reported when the pool closes", async () => {
+    const failed = new Error("cannot close");
+
+    const result = await withPool({
+      create: () => TE.right(1),
+      destroy: () => TE.left(failed),
+      min: 0,
+      max: 1,
+      idleTimeoutMillis: 10,
+      reapIntervalMillis: 10,
+    })((acquire) =>
+      pipe(
+        useResource(acquire),
+        // the resource is free now; let the reaper destroy it
+        TE.tapTask(() => T.delay(60)(T.of(undefined))),
+      ),
+    )();
+
+    expect(result).toStrictEqual(E.left(failed));
+  });
+
+  test("the first failure wins", async () => {
+    let failures = 0;
+
+    const result = await withPool({
+      create: () => TE.right(1),
+      destroy: () => TE.left(new Error(`failure ${String((failures += 1))}`)),
+      validate: () => TE.right(false),
+      min: 0,
+      max: 1,
+      acquireTimeoutMillis: 30,
+    })(useResource)();
+
+    expect(result).toStrictEqual(E.left(new Error("failure 1")));
+    expect(failures).toBeGreaterThan(1);
+  });
+
+  test("one that outlives destroyTimeoutMillis fails the run", async () => {
+    const result = await withPool({
+      create: () => TE.right(1),
+      destroy: () => pipe(T.delay(100)(T.of(undefined)), TE.fromTask),
+      min: 0,
+      max: 1,
+      destroyTimeoutMillis: 10,
+    })(useResource)();
+
+    expect(result).toStrictEqual(
+      E.left(new Error("fp-ts-pool: destroy timed out")),
+    );
+    expect(E.isLeft(result) && result.left.cause).toBeInstanceOf(TimeoutError);
+  });
+
+  test("log hears about each failure, and a log that throws changes nothing", async () => {
+    const log = vi.fn((message: string) => {
+      if (message.startsWith("fp-ts-pool")) {
+        throw new Error("log is broken");
+      }
+    });
+
+    const result = await withPool({
+      create: () => TE.right(1),
+      destroy: () => TE.left(new Error("cannot close")),
+      log,
+      min: 0,
+      max: 1,
+    })(useResource)();
+
+    expect(result).toStrictEqual(E.left(new Error("cannot close")));
+    expect(log).toHaveBeenCalledWith(
+      "fp-ts-pool: destroy failed: cannot close",
+    );
+  });
+});
+
+describe("validate", () => {
+  test.each([
+    ["Right(false)", () => TE.right(false)],
+    ["a Left", () => TE.left(new Error("invalid"))],
+    [
+      "a throw",
+      () => {
+        throw new Error("invalid");
+      },
+    ],
+    ["a rejection", () => () => Promise.reject(new Error("invalid"))],
+  ])(
+    "a resource that fails with %s is destroyed and replaced",
+    async (_, failing) => {
+      const resources = createResources();
+
+      const result = await withPool({
+        ...resources.factory,
+        validate: (resource) =>
+          resource === 1
+            ? (failing as () => TE.TaskEither<Error, boolean>)()
+            : TE.right(true),
+        min: 0,
+        max: 1,
+      })(useResource)();
+
+      expect(result).toStrictEqual(E.right(2));
+      expect(resources.log).toStrictEqual([
+        "create 1",
+        "destroy 1",
+        "create 2",
+        "destroy 2",
+      ]);
+    },
+  );
+});
+
+describe("the pool's lifetime", () => {
+  test("an acquire after the pool closed is a Left", async () => {
+    let leaked: (() => B.Bracket<Error, number>) | undefined;
+
+    await withPool({
+      create: () => TE.right(1),
+      destroy: () => TE.right(undefined),
+      min: 0,
+      max: 1,
+    })((acquire) => {
+      leaked = acquire;
+      return TE.right(undefined);
+    })();
+
+    expect(leaked).toBeDefined();
+    const error = await leftOf(
+      useResource(leaked as () => B.Bracket<Error, number>),
+    );
+    expect(error.message).toBe("fp-ts-pool: acquire after the pool closed");
+  });
+
+  test.each([
+    ["min > max", { min: 2, max: 1 }, /opt\.max is smaller than opt\.min/],
+    ["max 0", { min: 0, max: 0 }, /opt\.max must be an integer > 0/],
+    [
+      "an unknown option",
+      { min: 0, max: 1, unknown: true },
+      /unsupported option opt\.unknown/,
+    ],
+  ])("%s is a Left when the TaskEither runs", async (_, options, message) => {
+    const run = withPool({
+      create: () => TE.right(1),
+      destroy: () => TE.right(undefined),
+      ...options,
+    })(useResource);
+
+    expect((await leftOf(run)).message).toMatch(message);
+  });
+});

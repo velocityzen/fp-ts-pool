@@ -1,5 +1,5 @@
 // Internals shared by the modules; not part of the public API.
-import * as E from "fp-ts/lib/Either.js";
+import type { Either, Left } from "fp-ts/lib/Either.js";
 import type * as TE from "fp-ts/lib/TaskEither.js";
 
 /**
@@ -16,16 +16,54 @@ export const box = <R>(value: R): Box<R> => ({ value });
 
 export const unbox = <R>(box: Box<R>): R => box.value;
 
-/**
- * Turns a TaskEither into the promise tarn expects: it resolves with the
- * Right, and rejects with the Left.
- */
-export const toPromise = <E, A>(task: TE.TaskEither<E, A>): Promise<A> =>
-  task().then((result) => {
-    if (E.isLeft(result)) {
-      // eslint-disable-next-line @typescript-eslint/only-throw-error -- tarn passes the value through
-      throw result.left;
-    }
+/** A function threw, or its promise rejected, with `defect`. */
+export interface Defect {
+  readonly _tag: "Defect";
+  readonly defect: unknown;
+}
 
-    return result.right;
-  });
+/** How a call that didn't succeed ended: with a Left, or a Defect. */
+export type Failure<E> = Left<E> | Defect;
+
+export const left = <E>(left: E): Left<E> => ({ _tag: "Left", left });
+
+const toDefect = (defect: unknown): Defect => ({ _tag: "Defect", defect });
+
+/**
+ * Calls `f` and runs the TaskEither it returns. It never throws or rejects:
+ * a throw from either step, or a rejection, settles as a Defect.
+ */
+export const attempt = <E, A>(
+  f: () => TE.TaskEither<E, A>,
+): Promise<Either<E, A> | Defect> => {
+  try {
+    return f()().catch(toDefect);
+  } catch (defect) {
+    return Promise.resolve(toDefect(defect));
+  }
+};
+
+/** The value a failure carries: the Left, or what was thrown. */
+export const reason = <E>(failure: Failure<E>): unknown =>
+  failure._tag === "Left" ? failure.left : failure.defect;
+
+/** A message for any value, even one whose `toString` throws. */
+export const describe = (value: unknown): string => {
+  try {
+    return value instanceof Error ? value.message : String(value);
+  } catch {
+    return "a value that can't be printed";
+  }
+};
+
+/**
+ * Carries a failure of `create` or `validate` through tarn. tarn reads
+ * `message` and `stack` from whatever it catches, so a bare Left such as
+ * `undefined` would throw inside tarn's handlers.
+ */
+export class Carrier<E> extends Error {
+  constructor(readonly failure: Failure<E>) {
+    super(describe(reason(failure)));
+    this.name = "Carrier";
+  }
+}
