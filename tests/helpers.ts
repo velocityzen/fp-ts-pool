@@ -40,17 +40,3 @@ export function testTaskEither<E, A>(
     }
   });
 }
-
-export const expectTaskEitherRight =
-  <A, E>(rightHandler: (value: A) => void) =>
-  (ma: TE.TaskEither<E, A>): T.Task<void> =>
-    TE.match((error) => {
-      throw error;
-    }, rightHandler)(ma);
-
-export const expectTaskEitherLeft =
-  <A, E>(leftHandler: (error: E) => void) =>
-  (ma: TE.TaskEither<E, A>): T.Task<void> =>
-    TE.match(leftHandler, () => {
-      throw new Error("It should not succeed");
-    })(ma);

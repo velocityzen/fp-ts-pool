@@ -4,6 +4,8 @@ export default defineConfig({
   test: {
     coverage: {
       include: ["lib/**/*.ts"],
+      // every line and branch of lib is tested; keep it that way
+      thresholds: { 100: true },
     },
     typecheck: {
       enabled: true,

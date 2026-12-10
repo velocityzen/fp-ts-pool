@@ -3,15 +3,13 @@ import * as A from "fp-ts/lib/Array.js";
 import { constVoid, pipe } from "fp-ts/lib/function.js";
 import * as T from "fp-ts/lib/Task.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
+import {
+  expectLeftTaskEither,
+  expectRightTaskEither,
+} from "jest-fp-ts-matchers";
 import { expect } from "vitest";
 import { withPool } from "../lib/index.js";
-import {
-  expectTaskEitherLeft,
-  expectTaskEitherRight,
-  flattenErrors,
-  fromSeparated,
-  testTaskEither,
-} from "./helpers.js";
+import { flattenErrors, fromSeparated, testTaskEither } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-confusing-void-expression
 const TEVoid = TE.of(constVoid());
@@ -57,7 +55,7 @@ testTaskEither("acquire only one client when running in sequence", () => {
         TE.mapLeft(flattenErrors),
       ),
     ),
-    expectTaskEitherRight((numbers) => {
+    expectRightTaskEither((numbers) => {
       expect(numbers).toStrictEqual([11, 21, 31]);
       expect(clients).toBe(0);
     }),
@@ -105,7 +103,7 @@ testTaskEither("acquire three clients when running in parallel", () => {
         TE.mapLeft(flattenErrors),
       ),
     ),
-    expectTaskEitherRight((numbers) => {
+    expectRightTaskEither((numbers) => {
       expect(numbers).toStrictEqual([13, 23, 33]);
       expect(clients).toBe(0);
     }),
@@ -161,7 +159,7 @@ testTaskEither("shuts down gracefully when a client returns Left", () => {
         TE.mapLeft(flattenErrors),
       ),
     ),
-    expectTaskEitherLeft((error) => {
+    expectLeftTaskEither((error) => {
       expect(error.message).toBe("Failed client #2");
       expect(clients).toBe(0);
     }),
@@ -228,7 +226,7 @@ testTaskEither("shuts down gracefully when create returns Left", () => {
         TE.mapLeft(flattenErrors),
       ),
     ),
-    expectTaskEitherLeft((error) => {
+    expectLeftTaskEither((error) => {
       expect(error.message).toBe("Failed to create more clients");
       expect(clients).toBe(0);
     }),

@@ -3,7 +3,7 @@ import * as E from "fp-ts/lib/Either.js";
 import { pipe } from "fp-ts/lib/function.js";
 import * as T from "fp-ts/lib/Task.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
-import { TimeoutError } from "tarn";
+import { Pool, TimeoutError } from "tarn";
 import { describe, expect, test, vi } from "vitest";
 import { withPool } from "../lib/index.js";
 import { createResources, sleep } from "./fixtures.js";
@@ -388,6 +388,64 @@ describe("the pool's lifetime", () => {
     );
     expect(error.message).toBe("fp-ts-pool: acquire after the pool closed");
   });
+
+  test("an acquire still waiting when the pool closes is a Left", async () => {
+    const resources = createResources();
+    let waiting: Promise<E.Either<Error, number>> | undefined;
+
+    const result = await withPool({ ...resources.factory, min: 0, max: 1 })(
+      (acquire) => {
+        // started and not waited for, so fn settles, and the pool closes,
+        // before the resource arrives
+        waiting = useResource(acquire)();
+        return TE.right(undefined);
+      },
+    )();
+
+    expect(result).toStrictEqual(E.right(undefined));
+    const error = await leftOf(
+      () => waiting as Promise<E.Either<Error, never>>,
+    );
+    expect(error.message).toBe(
+      "fp-ts-pool: the pool closed while an acquire waited",
+    );
+    expect(error.cause).toStrictEqual(new Error("aborted"));
+    expect(resources.log).toStrictEqual(["create 1", "destroy 1"]);
+  });
+
+  test.each([
+    ["a value", "nope", new Error("nope")],
+    ["an Error", new Error("nope"), new Error("nope")],
+  ])(
+    "an acquire tarn rejects with %s it doesn't know is a Left",
+    async (_, rejection, expected) => {
+      const acquire = vi
+        .spyOn(Pool.prototype, "acquire")
+        .mockImplementationOnce(function (this: Pool<unknown>) {
+          // the once implementation is used up, so this is tarn's acquire
+          const pending = this.acquire();
+          // tarn types the reason as an Error, but rejects with anything a
+          // create throws
+          pending.reject(rejection as Error);
+          return pending;
+        });
+
+      try {
+        const error = await leftOf(
+          withPool({
+            create: () => TE.right(1),
+            destroy: () => TE.right(undefined),
+            min: 0,
+            max: 1,
+          })(useResource),
+        );
+
+        expect(error).toStrictEqual(expected);
+      } finally {
+        acquire.mockRestore();
+      }
+    },
+  );
 
   test.each([
     ["min > max", { min: 2, max: 1 }, /opt\.max is smaller than opt\.min/],

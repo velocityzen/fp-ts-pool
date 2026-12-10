@@ -1,6 +1,8 @@
 import { Bracket as B } from "fp-ts-bracket";
+import * as A from "fp-ts/lib/Array.js";
 import * as E from "fp-ts/lib/Either.js";
 import { pipe } from "fp-ts/lib/function.js";
+import * as T from "fp-ts/lib/Task.js";
 import * as TE from "fp-ts/lib/TaskEither.js";
 import { describe, expect, test } from "vitest";
 import { type Acquire, pool, withPool } from "../lib/index.js";
@@ -104,6 +106,81 @@ describe("pool", () => {
       "destroy 2",
     ]);
   });
+
+  test("concurrent runs are separate pools, each with its own max", async () => {
+    const resources = createResources();
+    const database = pool({ ...resources.factory, min: 0, max: 1 });
+    // each run holds its one resource until both runs have one
+    const held = Promise.withResolvers<undefined>();
+    let holding = 0;
+    const run = pipe(
+      database,
+      B.use((acquire) =>
+        pipe(
+          acquire(),
+          B.use((resource) => async () => {
+            holding += 1;
+            if (holding === 2) {
+              held.resolve(undefined);
+            }
+            await held.promise;
+            return E.right(resource);
+          }),
+        ),
+      ),
+    );
+
+    const results = await Promise.all([run(), run()]);
+
+    expect(results).toStrictEqual([E.right(1), E.right(2)]);
+    expect(resources.created).toBe(2);
+    expect(resources.live).toBe(0);
+  });
+});
+
+describe("contention", () => {
+  test.each([1, 3, 8])(
+    "with max %i, never more than max resources are created or in use",
+    async (max) => {
+      const resources = createResources();
+      let inUse = 0;
+      let peak = 0;
+
+      const result = await withPool({ ...resources.factory, min: 0, max })(
+        (acquire) =>
+          pipe(
+            Array.from({ length: 40 }, (_, job) => job),
+            A.traverse(TE.ApplicativePar)((job) =>
+              pipe(
+                acquire(),
+                B.use(() =>
+                  pipe(
+                    TE.fromIO(() => {
+                      inUse += 1;
+                      peak = Math.max(peak, inUse);
+                    }),
+                    TE.chainFirst(() =>
+                      TE.fromTask(T.delay(job % 3)(T.of(undefined))),
+                    ),
+                    TE.map(() => {
+                      inUse -= 1;
+                      return job;
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      )();
+
+      expect(result).toStrictEqual(
+        E.right(Array.from({ length: 40 }, (_, job) => job)),
+      );
+      expect(peak).toBe(max);
+      expect(resources.created).toBe(max);
+      expect(resources.live).toBe(0);
+    },
+  );
 });
 
 describe("error types", () => {
