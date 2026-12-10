@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="fp-ts-docs">
+<title>fp-ts-pool</title>
+<meta name="description" content="Resource Pool for fp-ts">
+<link rel="stylesheet" href="assets/style.css">
+<script>try{var t=localStorage.getItem("fp-ts-docs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<script defer src="assets/search-index.js"></script>
+<script defer src="assets/app.js"></script>
+</head>
+<body data-root="">
+<a class="skip-link" href="#content">Skip to content</a>
+<header class="topbar">
+<button class="icon-button menu-toggle" type="button" aria-label="Toggle navigation" aria-expanded="false"><span></span></button>
+<a class="brand" href="index.html">fp-ts-pool</a>
+<button class="search-trigger" type="button" aria-label="Search"><span>Search</span><kbd>/</kbd></button>
+<nav class="topbar-links"><a class="topbar-link" href="https://velocityzen.github.io/fp-ts-pool/">Homepage</a><button class="icon-button theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button></nav>
+</header>
+<div class="layout">
+<aside class="sidebar"><nav class="sidebar-nav" aria-label="Modules"><a class="nav-link" href="index.html" aria-current="page">Home</a><a class="nav-link" href="modules/index.html">Modules</a><ul class="module-list"><li><a href="modules/index.ts.html">index</a></li><li><a href="modules/withPool.ts.html">withPool</a></li></ul></nav></aside>
+<main id="content" class="content"><div class="prose"><h1 id="resource-pool-for-fp-ts">Resource Pool for fp-ts</h1>
+<p><a href="https://www.npmjs.com/package/fp-ts-pool"><img src="https://img.shields.io/npm/v/fp-ts-pool.svg?style=flat-square" alt="NPM Version"></a>
+<a href="https://www.npmjs.com/package/fp-ts-pool"><img src="https://img.shields.io/npm/dt/fp-ts-pool.svg?style=flat-square" alt="NPM Downloads"></a></p>
+<p>A pool of resources, such as database connections, for
+<a href="https://gcanti.github.io/fp-ts">fp-ts</a>, built on
+<a href="https://github.com/vincit/tarn.js">tarn</a>. You describe how to create and
+destroy a resource as TaskEithers. The pool hands each one out as a
+<a href="https://github.com/velocityzen/fp-ts-bracket">Bracket</a>, so it goes back to
+the pool however its use ends, and the pool is itself a Bracket, which
+destroys every resource when it closes.</p>
+<p><strong>Upgrading from 0.1?</strong> 1.0.0 makes fp-ts-bracket 1.0 a peer dependency,
+fails an acquire at once when <code>create</code> fails, reports failed destroys and
+joins error types. The
+<a href="https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md">upgrade guide</a>
+lists every change and what to do about it.</p>
+<h2 id="installation">Installation</h2>
+<pre class="code"><code>npm install fp<span class="tok-punctuation">-</span>ts fp<span class="tok-punctuation">-</span>ts<span class="tok-punctuation">-</span>bracket fp<span class="tok-punctuation">-</span>ts<span class="tok-punctuation">-</span>pool</code></pre>
+<p>It needs Node.js 22 or later. <code>fp-ts</code> 2.16 or later and <code>fp-ts-bracket</code> 1.0
+or later are peer dependencies: the pool hands out brackets that you combine
+with your own. Make sure to always have a single version of <code>fp-ts</code> installed in your project. Multiple versions are known to cause <code>tsc</code> to hang during compilation. You can check the versions currently installed using <code>npm ls fp-ts</code> (make sure there&#39;s a single version and all the others are marked as <code>deduped</code>).</p>
+<p>Import from the package root, with ESM or CommonJS:</p>
+<pre class="code" data-language="ts"><code><span class="tok-keyword">import</span> <span class="tok-punctuation">{</span> pool<span class="tok-punctuation">,</span> withPool <span class="tok-punctuation">}</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts-pool&quot;</span><span class="tok-punctuation">;</span></code></pre>
+<h1 id="usage">Usage</h1>
+<p><code>pool(options)</code> is a <code>Bracket</code> whose resource is <code>acquire</code>, a function that
+takes a resource from the pool. <code>acquire()</code> is a <code>Bracket</code> too: hand it to
+<code>B.use</code> with what to do with the resource, and it goes back to the pool when
+that&#39;s done.</p>
+<pre class="code" data-language="ts"><code><span class="tok-keyword">import</span> <span class="tok-punctuation">{</span> pipe <span class="tok-punctuation">}</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts/function&quot;</span><span class="tok-punctuation">;</span>
+<span class="tok-keyword">import</span> <span class="tok-punctuation">*</span> <span class="tok-keyword">as</span> <span class="tok-type">TE</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts/TaskEither&quot;</span><span class="tok-punctuation">;</span>
+<span class="tok-keyword">import</span> <span class="tok-punctuation">{</span> <span class="tok-type">Bracket</span> <span class="tok-keyword">as</span> <span class="tok-type">B</span> <span class="tok-punctuation">}</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts-bracket&quot;</span><span class="tok-punctuation">;</span>
+<span class="tok-keyword">import</span> <span class="tok-punctuation">{</span> pool <span class="tok-punctuation">}</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts-pool&quot;</span><span class="tok-punctuation">;</span>
+
+<span class="tok-keyword">interface</span> <span class="tok-declaration">Connection</span> <span class="tok-punctuation">{</span>
+  <span class="tok-keyword">readonly</span> query<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span>sql<span class="tok-punctuation">:</span> <span class="tok-builtin">string</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> TE<span class="tok-punctuation">.</span><span class="tok-type">TaskEither</span><span class="tok-punctuation">&lt;</span><span class="tok-type">Error</span><span class="tok-punctuation">,</span> <span class="tok-type">Array</span><span class="tok-punctuation">&lt;</span><span class="tok-builtin">unknown</span><span class="tok-punctuation">&gt;</span><span class="tok-punctuation">&gt;</span><span class="tok-punctuation">;</span>
+  <span class="tok-keyword">readonly</span> close<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> TE<span class="tok-punctuation">.</span><span class="tok-type">TaskEither</span><span class="tok-punctuation">&lt;</span><span class="tok-type">Error</span><span class="tok-punctuation">,</span> <span class="tok-builtin">void</span><span class="tok-punctuation">&gt;</span><span class="tok-punctuation">;</span>
+<span class="tok-punctuation">}</span>
+
+<span class="tok-keyword">declare</span> <span class="tok-keyword">const</span> <span class="tok-declaration">connect</span><span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span>url<span class="tok-punctuation">:</span> <span class="tok-builtin">string</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> TE<span class="tok-punctuation">.</span><span class="tok-type">TaskEither</span><span class="tok-punctuation">&lt;</span><span class="tok-type">Error</span><span class="tok-punctuation">,</span> <span class="tok-type">Connection</span><span class="tok-punctuation">&gt;</span><span class="tok-punctuation">;</span>
+
+<span class="tok-keyword">const</span> <span class="tok-declaration">database</span> <span class="tok-punctuation">=</span> <span class="tok-function">pool</span><span class="tok-punctuation">(</span><span class="tok-punctuation">{</span>
+  create<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> <span class="tok-function">connect</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;postgres://localhost/shop&quot;</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  destroy<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span>connection<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> connection<span class="tok-punctuation">.</span><span class="tok-function">close</span><span class="tok-punctuation">(</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  min<span class="tok-punctuation">:</span> <span class="tok-number">0</span><span class="tok-punctuation">,</span>
+  max<span class="tok-punctuation">:</span> <span class="tok-number">10</span><span class="tok-punctuation">,</span>
+<span class="tok-punctuation">}</span><span class="tok-punctuation">)</span><span class="tok-punctuation">;</span>
+
+<span class="tok-comment">// one pool for the whole program; each query borrows a connection</span>
+<span class="tok-keyword">const</span> <span class="tok-declaration">program</span> <span class="tok-punctuation">=</span> <span class="tok-function">pipe</span><span class="tok-punctuation">(</span>
+  database<span class="tok-punctuation">,</span>
+  B<span class="tok-punctuation">.</span><span class="tok-function">use</span><span class="tok-punctuation">(</span><span class="tok-punctuation">(</span>acquire<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> <span class="tok-punctuation">{</span>
+    <span class="tok-keyword">const</span> <span class="tok-declaration">query</span> <span class="tok-punctuation">=</span> <span class="tok-punctuation">(</span>sql<span class="tok-punctuation">:</span> <span class="tok-builtin">string</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span>
+      <span class="tok-function">pipe</span><span class="tok-punctuation">(</span>
+        <span class="tok-function">acquire</span><span class="tok-punctuation">(</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+        B<span class="tok-punctuation">.</span><span class="tok-function">use</span><span class="tok-punctuation">(</span><span class="tok-punctuation">(</span>connection<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> connection<span class="tok-punctuation">.</span><span class="tok-function">query</span><span class="tok-punctuation">(</span>sql<span class="tok-punctuation">)</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+      <span class="tok-punctuation">)</span><span class="tok-punctuation">;</span>
+
+    <span class="tok-comment">// two connections at once, both back in the pool when their query ends</span>
+    <span class="tok-keyword">return</span> <span class="tok-function">pipe</span><span class="tok-punctuation">(</span>
+      TE<span class="tok-punctuation">.</span><span class="tok-type">Do</span><span class="tok-punctuation">,</span>
+      TE<span class="tok-punctuation">.</span><span class="tok-function">apS</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;users&quot;</span><span class="tok-punctuation">,</span> <span class="tok-function">query</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;select * from users&quot;</span><span class="tok-punctuation">)</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+      TE<span class="tok-punctuation">.</span><span class="tok-function">apS</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;orders&quot;</span><span class="tok-punctuation">,</span> <span class="tok-function">query</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;select * from orders&quot;</span><span class="tok-punctuation">)</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+    <span class="tok-punctuation">)</span><span class="tok-punctuation">;</span>
+  <span class="tok-punctuation">}</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+<span class="tok-punctuation">)</span><span class="tok-punctuation">;</span>
+
+<span class="tok-keyword">const</span> <span class="tok-declaration">result</span> <span class="tok-punctuation">=</span> <span class="tok-keyword">await</span> <span class="tok-function">program</span><span class="tok-punctuation">(</span><span class="tok-punctuation">)</span><span class="tok-punctuation">;</span> <span class="tok-comment">// Either&lt;Error, { users; orders }&gt;</span></code></pre>
+<p><code>withPool(options)(fn)</code> is the same as <code>pipe(pool(options), B.use(fn))</code>:</p>
+<pre class="code" data-language="ts"><code><span class="tok-keyword">import</span> <span class="tok-punctuation">{</span> withPool <span class="tok-punctuation">}</span> <span class="tok-keyword">from</span> <span class="tok-string">&quot;fp-ts-pool&quot;</span><span class="tok-punctuation">;</span>
+
+<span class="tok-keyword">const</span> <span class="tok-declaration">withDatabase</span> <span class="tok-punctuation">=</span> <span class="tok-function">withPool</span><span class="tok-punctuation">(</span><span class="tok-punctuation">{</span>
+  create<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> <span class="tok-function">connect</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;postgres://localhost/shop&quot;</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  destroy<span class="tok-punctuation">:</span> <span class="tok-punctuation">(</span>connection<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> connection<span class="tok-punctuation">.</span><span class="tok-function">close</span><span class="tok-punctuation">(</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  min<span class="tok-punctuation">:</span> <span class="tok-number">0</span><span class="tok-punctuation">,</span>
+  max<span class="tok-punctuation">:</span> <span class="tok-number">10</span><span class="tok-punctuation">,</span>
+<span class="tok-punctuation">}</span><span class="tok-punctuation">)</span><span class="tok-punctuation">;</span>
+
+<span class="tok-keyword">const</span> <span class="tok-declaration">program</span> <span class="tok-punctuation">=</span> <span class="tok-function">withDatabase</span><span class="tok-punctuation">(</span><span class="tok-punctuation">(</span>acquire<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span>
+  <span class="tok-function">pipe</span><span class="tok-punctuation">(</span>
+    <span class="tok-function">acquire</span><span class="tok-punctuation">(</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+    B<span class="tok-punctuation">.</span><span class="tok-function">use</span><span class="tok-punctuation">(</span><span class="tok-punctuation">(</span>connection<span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> connection<span class="tok-punctuation">.</span><span class="tok-function">query</span><span class="tok-punctuation">(</span><span class="tok-string">&quot;select 1&quot;</span><span class="tok-punctuation">)</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  <span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+<span class="tok-punctuation">)</span><span class="tok-punctuation">;</span></code></pre>
+<p>A pool combines with other brackets, so a program can open two pools, or a
+pool and a cache client, together. If one fails to open, the others are
+closed:</p>
+<pre class="code" data-language="ts"><code><span class="tok-keyword">const</span> <span class="tok-declaration">program</span> <span class="tok-punctuation">=</span> <span class="tok-function">pipe</span><span class="tok-punctuation">(</span>
+  B<span class="tok-punctuation">.</span><span class="tok-function">sequenceT</span><span class="tok-punctuation">(</span>database<span class="tok-punctuation">,</span> cache<span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+  B<span class="tok-punctuation">.</span><span class="tok-function">use</span><span class="tok-punctuation">(</span><span class="tok-punctuation">(</span><span class="tok-punctuation">[</span>acquireConnection<span class="tok-punctuation">,</span> acquireCacheClient<span class="tok-punctuation">]</span><span class="tok-punctuation">)</span> <span class="tok-punctuation">=&gt;</span> <span class="tok-punctuation">...</span><span class="tok-punctuation">)</span><span class="tok-punctuation">,</span>
+<span class="tok-punctuation">)</span><span class="tok-punctuation">;</span></code></pre>
+<h1 id="how-the-pool-behaves">How the pool behaves</h1>
+<ul>
+<li><p><strong>One pool per run.</strong> Nothing happens until the TaskEither runs. Each run
+creates a pool and destroys it, with every resource in it, once the
+function given to <code>B.use</code> settles. Run it once around the program rather
+than once per request: a second run starts again with no resources.</p></li>
+<li><p><strong>Resources are created on demand.</strong> An acquire takes a free resource or,
+when fewer than <code>max</code> exist, creates one; otherwise it waits for one to
+come back. <code>min</code> doesn&#39;t create any up front: it only stops idle
+resources from being destroyed.</p></li>
+<li><p><strong>Every resource goes back.</strong> The resource returns to the pool when the
+function given to its <code>B.use</code> ends, whether it returns a Left or a Right,
+throws or rejects.</p></li>
+<li><p><strong>Validation.</strong> <code>validate</code> checks a free resource before it&#39;s handed out.
+On <code>false</code>, a Left, a throw or a rejection, the pool destroys it and tries
+another.</p></li>
+<li><p><strong>More than <code>max</code> at once can&#39;t be acquired.</strong> A group that holds all its
+resources until it has every one, such as
+<code>B.sequenceT(acquire(), acquire(), acquire())</code> with <code>max: 2</code>, or an
+acquire inside the <code>use</code> of another with <code>max: 1</code>, waits until
+<code>acquireTimeoutMillis</code> and fails. Acquire inside each task instead, as
+<code>query</code> does above: tasks then take turns with the resources.</p></li>
+<li><p><strong>Errors join.</strong> <code>create</code>, <code>destroy</code> and <code>validate</code> may fail with any type
+<code>E</code>, and so may the function given to <code>B.use</code>. The pool&#39;s own failures are
+<code>Error</code>s, so the program is a <code>TaskEither&lt;E | Error | …, A&gt;</code>.</p></li>
+<li><p><strong>A failed create</strong> fails the first acquire waiting for a resource with
+the same Left, at once. With <code>propagateCreateError: false</code>, tarn&#39;s default, the pool retries
+every <code>createRetryIntervalMillis</code> until the acquire times out, and the
+timeout&#39;s <code>cause</code> is the last failure.</p></li>
+<li><p><strong>A failed destroy</strong> doesn&#39;t stop the others. The pool records every
+failure, whether it comes while the pool runs (an invalid or idle resource)
+or when it closes, and the first one fails the program once every resource
+is destroyed, even if the program succeeded. A destroy that outlives
+<code>destroyTimeoutMillis</code> counts as a failure. <code>log</code> hears about each one.</p></li>
+<li><p><strong>Timeouts</strong> are Lefts that say how long the acquire waited and how full
+the pool was:</p>
+<pre class="code"><code>fp<span class="tok-punctuation">-</span>ts<span class="tok-punctuation">-</span>pool<span class="tok-punctuation">:</span> no resource after <span class="tok-number">30001</span> ms<span class="tok-punctuation">,</span> <span class="tok-keyword">with</span> <span class="tok-number">10</span> <span class="tok-keyword">of</span> <span class="tok-number">10</span> <span class="tok-keyword">in</span> use</code></pre>
+<p>An acquire made after the pool closed, or still waiting when it closes, is
+a Left too.</p></li>
+<li><p><strong>Invalid options</strong> (<code>min</code> greater than <code>max</code>, a <code>max</code> of 0, an unknown
+option) are a Left when the TaskEither runs, not a throw.</p></li>
+<li><p><strong>Throws and rejections</strong> in <code>create</code>, <code>destroy</code> or a function given to
+<code>B.use</code> release every resource and destroy the pool, and then the
+TaskEither rejects with the original error, as in fp-ts-bracket.</p></li>
+</ul>
+<h2 id="options">Options</h2>
+<p><code>create</code>, <code>destroy</code>, <code>min</code> and <code>max</code> are required.</p>
+<div class="table"><table>
+<thead><tr><th>Option</th><th>Default</th><th></th></tr></thead>
+<tbody>
+<tr><td><code>create</code></td><td></td><td><code>() =&gt; TaskEither&lt;E, R&gt;</code></td></tr>
+<tr><td><code>destroy</code></td><td></td><td><code>(resource: R) =&gt; TaskEither&lt;E, void&gt;</code></td></tr>
+<tr><td><code>validate</code></td><td></td><td><code>(resource: R) =&gt; TaskEither&lt;E, boolean&gt;</code>, before each hand-out</td></tr>
+<tr><td><code>min</code></td><td></td><td>free resources to keep from being destroyed when idle</td></tr>
+<tr><td><code>max</code></td><td></td><td>resources that may exist at once</td></tr>
+<tr><td><code>acquireTimeoutMillis</code></td><td><code>30000</code></td><td>how long an acquire waits</td></tr>
+<tr><td><code>createTimeoutMillis</code></td><td><code>30000</code></td><td>how long a create may take</td></tr>
+<tr><td><code>destroyTimeoutMillis</code></td><td><code>5000</code></td><td>how long a destroy may take</td></tr>
+<tr><td><code>idleTimeoutMillis</code></td><td><code>30000</code></td><td>how long a free resource above <code>min</code> lives</td></tr>
+<tr><td><code>reapIntervalMillis</code></td><td><code>1000</code></td><td>how often idle resources are looked for</td></tr>
+<tr><td><code>createRetryIntervalMillis</code></td><td><code>200</code></td><td>how long to wait before retrying a failed create</td></tr>
+<tr><td><code>propagateCreateError</code></td><td>**<code>true</code>**</td><td>fail the waiting acquire at once when <code>create</code> fails; tarn&#39;s default is <code>false</code></td></tr>
+<tr><td><code>log</code></td><td></td><td><code>(message: string) =&gt; void</code>, for tarn&#39;s warnings and failed destroys</td></tr>
+</tbody>
+</table></div>
+<h1 id="documentation">Documentation</h1>
+<p><strong>Disclaimer</strong>. Teaching functional programming is out of scope of this project, so the documentation assumes you already know what FP is.</p>
+<ul>
+<li><a href="https://velocityzen.github.io/fp-ts-pool/">API reference</a>, generated from
+the source with <code>npm run docs</code> by
+<a href="https://github.com/velocityzen/fp-ts-docs">fp-ts-docs</a>, which also
+type-checks and runs every example.</li>
+<li><a href="https://github.com/velocityzen/fp-ts-pool/blob/main/UPGRADING.md">Upgrading from 0.1</a>,
+with every change in 1.0.0 and what to do about it.</li>
+<li><a href="https://github.com/velocityzen/fp-ts-bracket">fp-ts-bracket</a>, for
+combining and using brackets.</li>
+<li><a href="https://github.com/vincit/tarn.js">tarn</a>, the pool underneath.</li>
+<li><a href="https://gcanti.github.io/fp-ts">fp-ts docs</a></li>
+<li><a href="https://gcanti.github.io/fp-ts/ecosystem/">ecosystem</a></li>
+</ul>
+<h1 id="license">License</h1>
+<p>The MIT License (MIT)</p></div></main>
+<aside class="toc"></aside>
+</div>
+<div class="search" hidden><div class="search-backdrop"></div><div class="search-panel" role="dialog" aria-modal="true" aria-label="Search">
+<input class="search-input" type="search" placeholder="Search the API" autocomplete="off" spellcheck="false" aria-label="Search the API">
+<ul class="search-results" role="listbox"></ul>
+<div class="search-help"><kbd>↑</kbd><kbd>↓</kbd> to move, <kbd>Enter</kbd> to open, <kbd>Esc</kbd> to close</div>
+</div></div>
+<footer class="footer">Generated by <a href="https://github.com/velocityzen/fp-ts-docs">fp-ts-docs</a></footer>
+</body>
+</html>
