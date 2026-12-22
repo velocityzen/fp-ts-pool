@@ -212,7 +212,11 @@ use or release. The pool reads the time with <code>performance.now()</code>, so 
 timers in tests must fake <code>performance</code> too, as Vitest&#39;s and Jest&#39;s do by
 default.</p>
 <pre class="code" data-language="sh"><code>npm run bench            # throughput against 1.0.0
-npm run bench:scaling    # time per job as the pool grows</code></pre>
+npm run bench:scaling    # time per job as the pool grows
+npm run bench:memory     # memory that stays after each operation</code></pre>
+<p>The pool keeps no memory for finished work. <code>npm run bench:memory</code> repeats
+each kind of work 80,000 times, with failures and timeouts included. It fails
+if the heap grows with the number of operations.</p>
 <h1 id="documentation">Documentation</h1>
 <p><strong>Disclaimer</strong>. Teaching functional programming is out of scope of this project, so the documentation assumes you already know what FP is.</p>
 <ul>

@@ -221,7 +221,12 @@ default.
 ```sh
 npm run bench            # throughput against 1.0.0
 npm run bench:scaling    # time per job as the pool grows
+npm run bench:memory     # memory that stays after each operation
 ```
+
+The pool keeps no memory for finished work. `npm run bench:memory` repeats
+each kind of work 80,000 times, with failures and timeouts included. It fails
+if the heap grows with the number of operations.
 
 # Documentation
 
