@@ -36,3 +36,4 @@ jobs:
         build
         check:package
         test:coverage
+        bench:memory
